@@ -1,2 +1,8 @@
 .vscode
 node_modules
+dist
+
+# Environment files — never commit secrets
+.env
+.env.*
+!.env.example
