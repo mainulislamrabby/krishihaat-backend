@@ -37,7 +37,9 @@ type OperatorProfile = {
   farmName: string;
 };
 
-async function loadOperatorProfile(operatorId: string): Promise<OperatorProfile> {
+async function loadOperatorProfile(
+  operatorId: string,
+): Promise<OperatorProfile> {
   // Same `_id` query form as middleware/auth.ts (ObjectId for 24-hex ids).
   const filter = { _id: idToMongoId(operatorId) } as { _id: ObjectId };
   const doc = await getDb().collection("user").findOne(filter);
@@ -273,10 +275,12 @@ export async function deleteBatch(operatorAuthId: string, id: string) {
  */
 async function confirmedOrdersReference(batchId: string): Promise<boolean> {
   const oid = new ObjectId(batchId);
-  const order = await getDb().collection(ORDERS_COLLECTION).findOne({
-    batchId: { $in: [oid, batchId] },
-    status: "confirmed",
-  });
+  const order = await getDb()
+    .collection(ORDERS_COLLECTION)
+    .findOne({
+      batchId: { $in: [oid, batchId] },
+      status: "confirmed",
+    });
   return order !== null;
 }
 
@@ -369,13 +373,15 @@ async function syncOrders(
 ): Promise<void> {
   try {
     const oid = new ObjectId(batchId);
-    await getDb().collection(ORDERS_COLLECTION).updateMany(
-      {
-        batchId: { $in: [oid, batchId] },
-        status: fromStatus,
-      },
-      { $set: update },
-    );
+    await getDb()
+      .collection(ORDERS_COLLECTION)
+      .updateMany(
+        {
+          batchId: { $in: [oid, batchId] },
+          status: fromStatus,
+        },
+        { $set: update },
+      );
   } catch (err) {
     console.error(
       `Batch order sync (${fromStatus} → ${String(update.status ?? "?")}) failed:`,

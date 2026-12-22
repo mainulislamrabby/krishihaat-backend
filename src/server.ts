@@ -1,21 +1,21 @@
-import 'dotenv/config';
+import "dotenv/config";
 import express, {
   type Express,
   type NextFunction,
   type Request,
   type Response,
-} from 'express';
-import cors from 'cors';
-import authRoutes from './routes/auth.js';
-import cropRoutes from './modules/crop/crop.route.js';
-import batchRoutes from './modules/batch/batch.route.js';
-import { connectMongoose } from './db.js';
-import { normalizeError } from './errors.js';
+} from "express";
+import cors from "cors";
+import authRoutes from "./routes/auth.js";
+import cropRoutes from "./modules/crop/crop.route.js";
+import batchRoutes from "./modules/batch/batch.route.js";
+import { connectMongoose } from "./db.js";
+import { normalizeError } from "./errors.js";
 
 const app: Express = express();
 
 const PORT: number = Number(process.env.PORT) || 5000;
-const HOST: string = process.env.HOST || '0.0.0.0';
+const HOST: string = process.env.HOST || "0.0.0.0";
 const CORS_ORIGIN: string | undefined = process.env.CORS_ORIGIN;
 
 app.use(express.json());
@@ -25,55 +25,53 @@ app.use(express.json());
 app.use(
   cors({
     origin: CORS_ORIGIN || true,
-    allowedHeaders: ['Content-Type', 'Authorization'],
+    allowedHeaders: ["Content-Type", "Authorization"],
   }),
 );
 
-app.get('/', (req: Request, res: Response) => {
-  res.send('KrishiHaat backend is running. See /api for endpoints.');
+app.get("/", (req: Request, res: Response) => {
+  res.send("KrishiHaat backend is running. See /api for endpoints.");
 });
 
 // Auth + role endpoints (JWT-protected; see src/middleware/auth.ts).
-app.use('/api/auth', authRoutes);
+app.use("/api/auth", authRoutes);
 
 // Crop master data — public list + admin CRUD
 // (see src/modules/crop/; admin routes use verifyToken → verifyAdmin).
-app.use('/api/crops', cropRoutes);
+app.use("/api/crops", cropRoutes);
 
 // Harvest batches — public open listings + verified-operator management
 // (see src/modules/batch/; ownership is enforced in the service against
 // the authenticated user id from Task 10's middleware).
-app.use('/api/batches', batchRoutes);
+app.use("/api/batches", batchRoutes);
 
 // JSON 404 for unknown API routes.
-app.use('/api', (req: Request, res: Response) => {
-  res.status(404).json({ error: 'NOT_FOUND', message: 'Endpoint not found.' });
+app.use("/api", (req: Request, res: Response) => {
+  res.status(404).json({ error: "NOT_FOUND", message: "Endpoint not found." });
 });
 
 // Central JSON error handler — maps known errors (HttpError, Mongoose
 // validation/cast, duplicate keys) to consistent JSON and falls back to a
 // generic 500. Never expose internals, secrets or token details.
-app.use(
-  (err: unknown, req: Request, res: Response, next: NextFunction) => {
-    if (res.headersSent) {
-      next(err);
-      return;
-    }
-    const mapped = normalizeError(err);
-    if (mapped) {
-      res
-        .status(mapped.status)
-        .json({ error: mapped.code, message: mapped.message });
-      return;
-    }
-    // Log a short message only (no request bodies, tokens or keys).
-    console.error('Unhandled error:', err instanceof Error ? err.message : err);
-    res.status(500).json({
-      error: 'INTERNAL_ERROR',
-      message: 'Something went wrong. Please try again.',
-    });
-  },
-);
+app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+  if (res.headersSent) {
+    next(err);
+    return;
+  }
+  const mapped = normalizeError(err);
+  if (mapped) {
+    res
+      .status(mapped.status)
+      .json({ error: mapped.code, message: mapped.message });
+    return;
+  }
+  // Log a short message only (no request bodies, tokens or keys).
+  console.error("Unhandled error:", err instanceof Error ? err.message : err);
+  res.status(500).json({
+    error: "INTERNAL_ERROR",
+    message: "Something went wrong. Please try again.",
+  });
+});
 
 async function start(): Promise<void> {
   // Mongoose powers the feature-module models (crop) on the same database
@@ -81,11 +79,16 @@ async function start(): Promise<void> {
   await connectMongoose();
   app.listen(PORT, HOST, () => {
     // Log non-sensitive startup info only — never log secrets.
-    console.log(`KrishiHaat backend listening on http://${HOST}:${PORT} [${process.env.NODE_ENV ?? 'development'}]`);
+    console.log(
+      `KrishiHaat backend listening on http://${HOST}:${PORT} [${process.env.NODE_ENV ?? "development"}]`,
+    );
   });
 }
 
 start().catch((err: unknown) => {
-  console.error('Failed to start server:', err instanceof Error ? err.message : err);
+  console.error(
+    "Failed to start server:",
+    err instanceof Error ? err.message : err,
+  );
   process.exit(1);
 });
