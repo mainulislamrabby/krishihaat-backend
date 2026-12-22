@@ -8,6 +8,7 @@
     "build": "tsc -p tsconfig.build.json",
     "start": "node dist/server.js",
     "typecheck": "tsc --noEmit",
+    "seed:crops": "tsx src/scripts/seed-crops.ts",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
   "keywords": [],

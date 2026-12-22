@@ -7,6 +7,9 @@ import express, {
 } from 'express';
 import cors from 'cors';
 import authRoutes from './routes/auth.js';
+import cropRoutes from './modules/crop/crop.route.js';
+import { connectMongoose } from './db.js';
+import { normalizeError } from './errors.js';
 
 const app: Express = express();
 
@@ -32,17 +35,29 @@ app.get('/', (req: Request, res: Response) => {
 // Auth + role endpoints (JWT-protected; see src/middleware/auth.ts).
 app.use('/api/auth', authRoutes);
 
+// Crop master data — public list + admin CRUD
+// (see src/modules/crop/; admin routes use verifyToken → verifyAdmin).
+app.use('/api/crops', cropRoutes);
+
 // JSON 404 for unknown API routes.
 app.use('/api', (req: Request, res: Response) => {
   res.status(404).json({ error: 'NOT_FOUND', message: 'Endpoint not found.' });
 });
 
-// Central JSON error handler — never expose internals, secrets or
-// token details to clients.
+// Central JSON error handler — maps known errors (HttpError, Mongoose
+// validation/cast, duplicate keys) to consistent JSON and falls back to a
+// generic 500. Never expose internals, secrets or token details.
 app.use(
   (err: unknown, req: Request, res: Response, next: NextFunction) => {
     if (res.headersSent) {
       next(err);
+      return;
+    }
+    const mapped = normalizeError(err);
+    if (mapped) {
+      res
+        .status(mapped.status)
+        .json({ error: mapped.code, message: mapped.message });
       return;
     }
     // Log a short message only (no request bodies, tokens or keys).
@@ -54,7 +69,17 @@ app.use(
   },
 );
 
-app.listen(PORT, HOST, () => {
-  // Log non-sensitive startup info only — never log secrets.
-  console.log(`KrishiHaat backend listening on http://${HOST}:${PORT} [${process.env.NODE_ENV ?? 'development'}]`);
+async function start(): Promise<void> {
+  // Mongoose powers the feature-module models (crop) on the same database
+  // the raw driver already uses for auth reads.
+  await connectMongoose();
+  app.listen(PORT, HOST, () => {
+    // Log non-sensitive startup info only — never log secrets.
+    console.log(`KrishiHaat backend listening on http://${HOST}:${PORT} [${process.env.NODE_ENV ?? 'development'}]`);
+  });
+}
+
+start().catch((err: unknown) => {
+  console.error('Failed to start server:', err instanceof Error ? err.message : err);
+  process.exit(1);
 });
