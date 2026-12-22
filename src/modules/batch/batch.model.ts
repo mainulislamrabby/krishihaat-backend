@@ -34,7 +34,7 @@ const batchSchema = new Schema<IBatch>(
     // Snapshot fields — refreshed whenever cropId changes so the frontend
     // can render listings without a join.
     cropName: { type: String, required: true, trim: true },
-    cropCategory: {
+    category: {
       type: String,
       required: true,
       enum: { values: [...CROP_CATEGORIES] },
@@ -44,7 +44,7 @@ const batchSchema = new Schema<IBatch>(
     operatorId: { type: Schema.Types.ObjectId, required: true },
     operatorEmail: { type: String, required: true, trim: true },
     operatorName: { type: String, default: "", trim: true },
-    operatorFarm: { type: String, default: "", trim: true },
+    farmName: { type: String, default: "", trim: true },
 
     district: {
       type: String,
@@ -94,7 +94,13 @@ const batchSchema = new Schema<IBatch>(
       },
     },
     imageAlt: { type: String, default: "", maxlength: [200, "Image alt text must be 200 characters or fewer."] },
-    delivery: { type: String, default: "", maxlength: [300, "Delivery note must be 300 characters or fewer."] },
+    // Required, non-negative delivery charge in BDT (client-provided —
+    // it is listing content, not a server-managed field).
+    deliveryCharge: {
+      type: Number,
+      required: [true, "Delivery charge is required."],
+      min: [0, "Delivery charge cannot be negative."],
+    },
 
     // Server-set on create ("open"); only the status endpoint changes it.
     status: {

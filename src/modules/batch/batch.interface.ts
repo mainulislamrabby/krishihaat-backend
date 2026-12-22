@@ -44,7 +44,7 @@ export interface IBatch {
   /** Snapshot of the crop name at (last) save time — for frontend display. */
   cropName: string;
   /** Snapshot of the crop category — for frontend filters/display. */
-  cropCategory: CropCategory;
+  category: CropCategory;
   /** Owner — derived from the authenticated user record, never a body. */
   operatorId: Types.ObjectId;
   /** Owner email — copied from the fresh `user` document at create time. */
@@ -52,7 +52,7 @@ export interface IBatch {
   /** Snapshot of the operator's display name. */
   operatorName: string;
   /** Snapshot of the operator's farm/group name (registration field). */
-  operatorFarm: string;
+  farmName: string;
   district: string;
   totalKg: number;
   /** Server-managed: initialized from totalKg, adjusted by edits/orders. */
@@ -64,7 +64,8 @@ export interface IBatch {
   /** Absolute http(s) URL — required by the existing UI. */
   image: string;
   imageAlt: string;
-  delivery: string;
+  /** Delivery charge in BDT — required, non-negative (client-provided). */
+  deliveryCharge: number;
   status: BatchStatus;
   createdAt: Date;
   updatedAt: Date;
@@ -82,7 +83,7 @@ export type BatchCreateInput = {
   description: string;
   image: string;
   imageAlt?: string;
-  delivery?: string;
+  deliveryCharge: number;
 };
 
 /** Partial update — server-managed fields are rejected by validation. */

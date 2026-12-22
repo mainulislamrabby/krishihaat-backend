@@ -75,7 +75,7 @@ function ownerObjectId(authId: string): ObjectId {
 
 /**
  * Crop gate for create/update: valid id → exists → active.
- * Snapshot fields (cropName/cropCategory) are taken from the returned doc.
+ * Snapshot fields (cropName/category) are taken from the returned doc.
  */
 async function requireActiveCrop(cropId: string) {
   if (!isValidObjectId(cropId)) {
@@ -149,12 +149,12 @@ export async function createBatch(
     title: input.title,
     cropId: crop._id,
     cropName: crop.name,
-    cropCategory: crop.category,
+    category: crop.category,
     // Ownership + snapshots from the authenticated record — NOT the body.
     operatorId: ownerObjectId(operatorAuthId),
     operatorEmail: profile.email,
     operatorName: profile.name,
-    operatorFarm: profile.farmName,
+    farmName: profile.farmName,
     district: input.district,
     totalKg: input.totalKg,
     // Server-initialized inventory: a fresh batch is fully available.
@@ -165,7 +165,7 @@ export async function createBatch(
     description: input.description,
     image: input.image,
     imageAlt: input.imageAlt ?? "",
-    delivery: input.delivery ?? "",
+    deliveryCharge: input.deliveryCharge,
     // Server-set status — clients may not choose it.
     status: "open" as BatchStatus,
   });
@@ -200,7 +200,7 @@ export async function updateBatch(
     const crop = await requireActiveCrop(cropId);
     batch.cropId = crop._id;
     batch.cropName = crop.name;
-    batch.cropCategory = crop.category;
+    batch.category = crop.category;
   }
 
   // Inventory consistency: sold/committed = total - available. The total
@@ -317,38 +317,54 @@ export async function changeBatchStatus(
     );
   }
 
-  // Order side-effects — see syncOrders for the documented contract with
-  // the future Order module. `delivered` intentionally changes no orders:
-  // per-order delivery confirmation belongs to that module.
+  // Order side-effects — see syncOrders for the documented field
+  // contract with the future Order module. Each sync touches ONLY
+  // orders of this batch in the expected source status.
   if (target === "dispatched") {
-    await syncOrders(_id, { status: "dispatched" });
+    await syncOrders(_id, "confirmed", { status: "dispatched" });
   } else if (target === "cancelled") {
-    await syncOrders(_id, {
+    await syncOrders(_id, "confirmed", {
       status: "cancelled",
-      refundStatus: "refund_pending",
+      paymentStatus: "refund_pending",
     });
+  } else if (target === "delivered") {
+    await syncOrders(_id, "dispatched", { status: "delivered" });
   }
 
   return Batch.findOne({ _id, operatorId }).lean();
 }
 
 /**
- * Best-effort order sync for the future Order module.
+ * Best-effort order synchronization for the future Order module.
  *
- * Documented field contract (the Order module must honor it):
- * - orders store `batchId` as an ObjectId (string form also matched),
- * - `status: "confirmed"` marks an order committed against the batch,
- * - cancellation additionally sets `refundStatus: "refund_pending"`
- *   (actual refund processing belongs to the Payment module, later).
+ * ── Documented field contract (the Order module must honor it) ────────
+ * - `batchId`  — ObjectId referencing the batch. The string form is
+ *                also matched for tolerance.
+ * - `status`   — order lifecycle. Only orders of THIS batch in
+ *                `fromStatus` are modified; orders in any other status
+ *                and orders of other batches are never touched:
+ *                  batch dispatched: "confirmed"  → "dispatched"
+ *                  batch cancelled:  "confirmed"  → "cancelled"
+ *                                     + `paymentStatus: "refund_pending"`
+ *                  batch delivered:  "dispatched" → "delivered"
+ *                No fake order records are ever written.
+ * - `paymentStatus` — payment/refund state. Cancellation sets
+ *                "refund_pending" here; actual refund processing belongs
+ *                to the future Payment module (out of scope until then).
  *
- * Safety before that module exists: the `orders` collection may not
- * exist — `updateMany` then matches nothing and creates nothing — and no
- * fake order records are ever written. Failures are logged (message
- * only) after the batch transition has already been persisted, so a
- * sync problem can never roll a batch back or leak internals.
+ * ── Reliability limitation (to be fixed during Order/Payment
+ *    integration) ─────────────────────────────────────────────────────
+ * The sync runs AFTER the batch transition has already been persisted
+ * and is intentionally best-effort: no transactions are used, and the
+ * `orders` collection may not exist yet (updateMany then matches
+ * nothing and creates nothing). Failures are NEVER silently swallowed —
+ * they are logged with context (message only, no payloads) — but they
+ * do not roll the batch state back. The Order module must therefore be
+ * able to reconcile order state against batch status when it lands.
  */
 async function syncOrders(
   batchId: string,
+  fromStatus: string,
   update: Record<string, unknown>,
 ): Promise<void> {
   try {
@@ -356,13 +372,13 @@ async function syncOrders(
     await getDb().collection(ORDERS_COLLECTION).updateMany(
       {
         batchId: { $in: [oid, batchId] },
-        status: "confirmed",
+        status: fromStatus,
       },
       { $set: update },
     );
   } catch (err) {
     console.error(
-      "Batch order sync failed:",
+      `Batch order sync (${fromStatus} → ${String(update.status ?? "?")}) failed:`,
       err instanceof Error ? err.message : err,
     );
   }

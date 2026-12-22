@@ -80,11 +80,11 @@ const batchFields = {
     .trim()
     .max(200, { message: "Image alt text must be 200 characters or fewer." })
     .optional(),
-  delivery: z
-    .string()
-    .trim()
-    .max(300, { message: "Delivery note must be 300 characters or fewer." })
-    .optional(),
+  // Required, non-negative numeric delivery charge (BDT).
+  deliveryCharge: z
+    .number()
+    .min(0, { message: "Delivery charge cannot be negative." })
+    .max(1_000_000, { message: "Delivery charge must be 1,000,000 or fewer." }),
 };
 
 /**
@@ -141,10 +141,10 @@ export const SERVER_MANAGED_FIELDS = [
   "operatorId",
   "operatorEmail",
   "operatorName",
-  "operatorFarm",
+  "farmName",
   "status",
   "cropName",
-  "cropCategory",
+  "category",
   "createdAt",
   "updatedAt",
 ] as const;
