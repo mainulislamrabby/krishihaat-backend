@@ -8,6 +8,7 @@ import express, {
 import cors from 'cors';
 import authRoutes from './routes/auth.js';
 import cropRoutes from './modules/crop/crop.route.js';
+import batchRoutes from './modules/batch/batch.route.js';
 import { connectMongoose } from './db.js';
 import { normalizeError } from './errors.js';
 
@@ -29,7 +30,7 @@ app.use(
 );
 
 app.get('/', (req: Request, res: Response) => {
-  res.send('Hello World!');
+  res.send('KrishiHaat backend is running. See /api for endpoints.');
 });
 
 // Auth + role endpoints (JWT-protected; see src/middleware/auth.ts).
@@ -38,6 +39,11 @@ app.use('/api/auth', authRoutes);
 // Crop master data — public list + admin CRUD
 // (see src/modules/crop/; admin routes use verifyToken → verifyAdmin).
 app.use('/api/crops', cropRoutes);
+
+// Harvest batches — public open listings + verified-operator management
+// (see src/modules/batch/; ownership is enforced in the service against
+// the authenticated user id from Task 10's middleware).
+app.use('/api/batches', batchRoutes);
 
 // JSON 404 for unknown API routes.
 app.use('/api', (req: Request, res: Response) => {
