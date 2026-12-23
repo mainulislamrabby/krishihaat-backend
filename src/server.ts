@@ -23,6 +23,7 @@ const HOST: string = process.env.HOST || "0.0.0.0";
 const CORS_ORIGIN: string | undefined = process.env.CORS_ORIGIN;
 
 app.use(express.json());
+app.use("/api/payments", express.urlencoded({ extended: true }));
 
 // Allow the Next.js frontend origin + the Authorization header used for
 // Bearer JWTs. Unconfigured â†’ reflect the request origin (dev fallback).
