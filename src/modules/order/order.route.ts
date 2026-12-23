@@ -15,6 +15,8 @@ import {
  *   POST  /api/orders                 — create a pending/unpaid order
  *   GET   /api/orders/my-orders       — list own orders
  *   GET   /api/orders/my-orders/:id   — read one own order
+ *   GET   /api/orders/my             — alias of /my-orders (assignment)
+ *   GET   /api/orders/my/:id         — alias of /my-orders/:id
  *
  * Operator:
  *   GET   /api/orders/operator/my-orders
@@ -29,6 +31,9 @@ const router = Router();
 router.post("/", verifyToken, verifyUser, createOrder);
 router.get("/my-orders", verifyToken, verifyUser, listMyOrders);
 router.get("/my-orders/:id", verifyToken, verifyUser, getMyOrder);
+// Assignment-required aliases (same handlers; existing routes preserved).
+router.get("/my", verifyToken, verifyUser, listMyOrders);
+router.get("/my/:id", verifyToken, verifyUser, getMyOrder);
 
 // Operator routes (orders for this operator's own batches only).
 router.get(

@@ -10,6 +10,7 @@ import authRoutes from "./routes/auth.js";
 import cropRoutes from "./modules/crop/crop.route.js";
 import batchRoutes from "./modules/batch/batch.route.js";
 import orderRoutes from "./modules/order/order.route.js";
+import paymentRoutes from "./modules/payment/payment.route.js";
 import operatorRoutes from "./modules/operator/operator.route.js";
 import adminRoutes from "./modules/admin/admin.route.js";
 import { connectMongoose } from "./db.js";
@@ -51,6 +52,9 @@ app.use("/api/batches", batchRoutes);
 // Orders â€” buyer placement + buyer/operator own-order reads
 // (see src/modules/order/; server derives identity/snapshots/pricing).
 app.use("/api/orders", orderRoutes);
+
+// Payment history (buyer) — Task 14, Step 2 (model foundation only).
+app.use("/api/payments", paymentRoutes);
 
 // Operator dashboard stats (Task 18) - verified by JWT + operator role.
 app.use("/api/operator", operatorRoutes);
