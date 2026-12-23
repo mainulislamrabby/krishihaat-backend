@@ -31,8 +31,15 @@ export async function createOrder(
     }
     rejectServerManagedFields(req.body);
     const input = parseOrThrow(orderCreateSchema, req.body);
-    const order = await orderService.createOrder(identity.id, input);
-    res.status(201).json({ order });
+    const result = await orderService.createOrder(identity.id, input);
+    res.status(201).json({
+      success: true,
+      message: "Payment initialized",
+      data: {
+        orderId: String(result.order._id),
+        gatewayUrl: result.gatewayUrl,
+      },
+    });
   } catch (err) {
     next(err);
   }

@@ -5,6 +5,7 @@ import { Batch } from "../batch/batch.model.js";
 import type { OrderCreateInput } from "./order.interface.js";
 import { getDb, idToMongoId, ObjectId } from "../../db.js";
 import { HttpError, isDuplicateKeyError } from "../../errors.js";
+import { initializePaymentGateway } from "../payment/payment.gateway.js";
 
 /**
  * Order business logic (HTTP-free). Controllers parse/validate; routes
@@ -148,7 +149,23 @@ export async function createOrder(buyerAuthId: string, input: OrderCreateInput) 
         paymentStatus: "unpaid",
         tranId: generateTranId(),
       });
-      return order;
+      // Task 14 Step 3: initialize SSLCommerz with the created order.
+      // The order stays pending/unpaid; the response carries the
+      // gateway redirect URL.
+      const gatewayInput = {
+        tranId: order.tranId,
+        totalAmount: order.totalAmount,
+        batchTitle: order.batchTitle,
+        cropName: order.cropName,
+        buyerName: order.buyerName,
+        buyerEmail: order.buyerEmail,
+        buyerPhone: order.buyerPhone,
+        deliveryAddress: order.deliveryAddress,
+        deliveryDistrict: order.deliveryDistrict,
+        quantityKg: order.quantityKg,
+      };
+      const gatewayUrl = await initializePaymentGateway(gatewayInput);
+      return { order, gatewayUrl };
     } catch (err) {
       if (isDuplicateKeyError(err) && attempt === 0) {
         continue; // regenerate tranId and retry once
