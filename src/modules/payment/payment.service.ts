@@ -15,8 +15,11 @@ async function findOrderByTranId(tranId: string): Promise<any | null> {
  *  index provides an additional deduplication layer for validated
  *  attempts. Status is only set on insert ($setOnInsert), so the
  *  first record's status is never overwritten by a concurrent callback.
+ *  Handles MongoDB E11000 duplicate-key errors safely: after a race,
+ *  retrieves the existing record instead of creating a new one.
  *  Returns { payment, created } where created is true only when a
- *  new document was actually inserted.
+ *  new document was actually inserted; false if an existing record
+ *  was found (including after a duplicate-key race).
  */
 async function createPaymentIdempotent(
   orderId: string,
@@ -58,15 +61,42 @@ async function createPaymentIdempotent(
       cropName: data.cropName,
     },
   };
-  // $upsertedId is a Mongoose property available when a new doc is inserted.
-  // Use as any to bypass strict type checking.
-  const result: any = await Order.findOneAndUpdate(
-    filter,
-    update,
-    { new: true, upsert: true, setDefaultsOnInsert: true }
-  );
-  const created: boolean = !!result.$upsertedId;
-  return { payment: result as IPayment, created };
+  try {
+    // $upsertedId is a Mongoose property available when a new doc is inserted.
+    // Use as any to bypass strict type checking.
+    const result: any = await Order.findOneAndUpdate(
+      filter,
+      update,
+      { new: true, upsert: true, setDefaultsOnInsert: true }
+    );
+    const created: boolean = !!result.$upsertedId;
+    return { payment: result as IPayment, created };
+  } catch (err: any) {
+    // Handle MongoDB E11000 duplicate-key error safely.
+    // After a concurrent upsert race, retrieve the existing record
+    // instead of creating a new one.
+    if (err.code === 11000) {
+      // Duplicate key: same (orderId, tranId) already exists.
+      // Retrieve the existing record and return it safely.
+      const existing: any = await Payment.findOne({
+        orderId: new (require('mongoose').Types).ObjectId(orderId),
+        tranId,
+      }).lean();
+      if (existing) {
+        return { payment: existing as IPayment, created: false };
+      }
+      // If not found (shouldn't happen), retry the upsert once.
+      const result: any = await Order.findOneAndUpdate(
+        filter,
+        update,
+        { new: true, upsert: true, setDefaultsOnInsert: true }
+      );
+      const created: boolean = !!result.$upsertedId;
+      return { payment: result as IPayment, created };
+    }
+    // Re-throw unrelated database errors.
+    throw err;
+  }
 }
 
 /** Validate a transaction via SSLCommerz's Validation API.

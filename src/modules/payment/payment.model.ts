@@ -108,6 +108,7 @@ paymentSchema.index({ orderId: 1, createdAt: -1 });
 paymentSchema.index({ buyerEmail: 1, createdAt: -1 });
 paymentSchema.index({ tranId: 1 });
 paymentSchema.index({ valId: 1 }, { unique: true, sparse: true });
+  paymentSchema.index({ orderId: 1, tranId: 1 }, { unique: true });
 
 /** Mongoose model for the `payments` collection. */
 export const Payment = model<IPayment>("Payment", paymentSchema);
