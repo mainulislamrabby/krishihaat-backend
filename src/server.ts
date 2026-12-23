@@ -11,6 +11,7 @@ import cropRoutes from "./modules/crop/crop.route.js";
 import batchRoutes from "./modules/batch/batch.route.js";
 import orderRoutes from "./modules/order/order.route.js";
 import operatorRoutes from "./modules/operator/operator.route.js";
+import adminRoutes from "./modules/admin/admin.route.js";
 import { connectMongoose } from "./db.js";
 import { normalizeError } from "./errors.js";
 
@@ -53,6 +54,9 @@ app.use("/api/orders", orderRoutes);
 
 // Operator dashboard stats (Task 18) - verified by JWT + operator role.
 app.use("/api/operator", operatorRoutes);
+
+// Admin dashboard endpoints (Task 19) - verified by JWT + admin role.
+app.use("/api/admin", adminRoutes);
 
 // JSON 404 for unknown API routes.
 app.use("/api", (req: Request, res: Response) => {
