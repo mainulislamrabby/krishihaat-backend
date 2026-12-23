@@ -1,4 +1,4 @@
-import "dotenv/config";
+﻿import "dotenv/config";
 import express, {
   type Express,
   type NextFunction,
@@ -10,6 +10,7 @@ import authRoutes from "./routes/auth.js";
 import cropRoutes from "./modules/crop/crop.route.js";
 import batchRoutes from "./modules/batch/batch.route.js";
 import orderRoutes from "./modules/order/order.route.js";
+import operatorRoutes from "./modules/operator/operator.route.js";
 import { connectMongoose } from "./db.js";
 import { normalizeError } from "./errors.js";
 
@@ -22,7 +23,7 @@ const CORS_ORIGIN: string | undefined = process.env.CORS_ORIGIN;
 app.use(express.json());
 
 // Allow the Next.js frontend origin + the Authorization header used for
-// Bearer JWTs. Unconfigured → reflect the request origin (dev fallback).
+// Bearer JWTs. Unconfigured â†’ reflect the request origin (dev fallback).
 app.use(
   cors({
     origin: CORS_ORIGIN || true,
@@ -37,25 +38,28 @@ app.get("/", (req: Request, res: Response) => {
 // Auth + role endpoints (JWT-protected; see src/middleware/auth.ts).
 app.use("/api/auth", authRoutes);
 
-// Crop master data — public list + admin CRUD
-// (see src/modules/crop/; admin routes use verifyToken → verifyAdmin).
+// Crop master data â€” public list + admin CRUD
+// (see src/modules/crop/; admin routes use verifyToken â†’ verifyAdmin).
 app.use("/api/crops", cropRoutes);
 
-// Harvest batches — public open listings + verified-operator management
+// Harvest batches â€” public open listings + verified-operator management
 // (see src/modules/batch/; ownership is enforced in the service against
 // the authenticated user id from Task 10's middleware).
 app.use("/api/batches", batchRoutes);
 
-// Orders — buyer placement + buyer/operator own-order reads
+// Orders â€” buyer placement + buyer/operator own-order reads
 // (see src/modules/order/; server derives identity/snapshots/pricing).
 app.use("/api/orders", orderRoutes);
+
+// Operator dashboard stats (Task 18) - verified by JWT + operator role.
+app.use("/api/operator", operatorRoutes);
 
 // JSON 404 for unknown API routes.
 app.use("/api", (req: Request, res: Response) => {
   res.status(404).json({ error: "NOT_FOUND", message: "Endpoint not found." });
 });
 
-// Central JSON error handler — maps known errors (HttpError, Mongoose
+// Central JSON error handler â€” maps known errors (HttpError, Mongoose
 // validation/cast, duplicate keys) to consistent JSON and falls back to a
 // generic 500. Never expose internals, secrets or token details.
 app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
@@ -83,7 +87,7 @@ async function start(): Promise<void> {
   // the raw driver already uses for auth reads.
   await connectMongoose();
   app.listen(PORT, HOST, () => {
-    // Log non-sensitive startup info only — never log secrets.
+    // Log non-sensitive startup info only â€” never log secrets.
     console.log(
       `KrishiHaat backend listening on http://${HOST}:${PORT} [${process.env.NODE_ENV ?? "development"}]`,
     );
@@ -97,3 +101,4 @@ start().catch((err: unknown) => {
   );
   process.exit(1);
 });
+
