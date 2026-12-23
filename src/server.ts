@@ -9,6 +9,7 @@ import cors from "cors";
 import authRoutes from "./routes/auth.js";
 import cropRoutes from "./modules/crop/crop.route.js";
 import batchRoutes from "./modules/batch/batch.route.js";
+import orderRoutes from "./modules/order/order.route.js";
 import { connectMongoose } from "./db.js";
 import { normalizeError } from "./errors.js";
 
@@ -44,6 +45,10 @@ app.use("/api/crops", cropRoutes);
 // (see src/modules/batch/; ownership is enforced in the service against
 // the authenticated user id from Task 10's middleware).
 app.use("/api/batches", batchRoutes);
+
+// Orders — buyer placement + buyer/operator own-order reads
+// (see src/modules/order/; server derives identity/snapshots/pricing).
+app.use("/api/orders", orderRoutes);
 
 // JSON 404 for unknown API routes.
 app.use("/api", (req: Request, res: Response) => {
