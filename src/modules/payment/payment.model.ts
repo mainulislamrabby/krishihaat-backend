@@ -11,9 +11,12 @@ import {
  * database (no second DB / no users collection).
  *
  * Multiple attempts per order are supported:
- * - `tranId` is intentionally NOT unique (a retried/cancelled
- *   attempt may share the order's tranId).
- * - `orderId` has no unique index.
+ * - `tranId` alone is NOT unique (a retried/cancelled attempt may share
+ *   the order's tranId), but the PAIR (orderId, tranId) IS unique — the
+ *   unique compound index below is what makes callback processing
+ *   idempotent per transaction. Different transactions for the same
+ *   order still create separate records.
+ * - `orderId` has no unique index of its own.
  * - `valId` gets a sparse unique index so each validated transaction
  *   can be processed once (callback idempotency), while attempts
  *   without a valId (FAILED/CANCELLED) are allowed.
@@ -101,14 +104,17 @@ const paymentSchema = new Schema<IPayment>(
 // Indexes for the hot reads:
 // - per-order attempts (multiple attempts per order)
 // - buyer payment history
-// - transaction lookup (tranId is not unique)
+// - transaction lookup (tranId alone is not unique)
 // - valId uniqueness for callback idempotency (sparse: failed/cancelled
 //   attempts may have no valId)
+// - (orderId, tranId) uniqueness: one Payment per transaction, enforced
+//   by MongoDB itself (verified against the live collection) so
+//   concurrent callbacks can never insert a duplicate record
 paymentSchema.index({ orderId: 1, createdAt: -1 });
 paymentSchema.index({ buyerEmail: 1, createdAt: -1 });
 paymentSchema.index({ tranId: 1 });
 paymentSchema.index({ valId: 1 }, { unique: true, sparse: true });
-  paymentSchema.index({ orderId: 1, tranId: 1 }, { unique: true });
+paymentSchema.index({ orderId: 1, tranId: 1 }, { unique: true });
 
 /** Mongoose model for the `payments` collection. */
 export const Payment = model<IPayment>("Payment", paymentSchema);

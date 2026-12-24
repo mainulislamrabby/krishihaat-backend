@@ -1,7 +1,7 @@
 import { Payment } from "./payment.model.js";
 import { type IPayment } from "./payment.interface.js";
 import { Order } from "../order/order.model.js";
-import { HttpError } from "../../errors.js";
+import { HttpError, isDuplicateKeyError } from "../../errors.js";
 import SSLCommerzPayment from "sslcommerz-lts";
 
 /** Find an Order by its server-stored tranId. */
@@ -9,35 +9,76 @@ async function findOrderByTranId(tranId: string): Promise<any | null> {
   return Order.findOne({ tranId }).lean();
 }
 
-/** Atomic idempotent payment creation.
- *  Key: (orderId, tranId) — repeated callbacks for the same
- *  transaction never insert a duplicate record. The sparse unique valId
- *  index provides an additional deduplication layer for validated
- *  attempts. Status is only set on insert ($setOnInsert), so the
- *  first record's status is never overwritten by a concurrent callback.
- *  Handles MongoDB E11000 duplicate-key errors safely: after a race,
- *  retrieves the existing record instead of creating a new one.
- *  Returns { payment, created } where created is true only when a
- *  new document was actually inserted; false if an existing record
- *  was found (including after a duplicate-key race).
+/** Server-copied snapshot values written into a Payment on insert. */
+type PaymentInsertData = {
+  valId?: string;
+  amount: number;
+  currency: string;
+  cardType: string;
+  buyerEmail: string;
+  operatorEmail: string;
+  cropName: string;
+  batchId: string;
+};
+
+/**
+ * True when `err` is a MongoDB duplicate-key (E11000) error.
+ *
+ * `isDuplicateKeyError()` in errors.ts relies on `instanceof`, which can
+ * miss errors raised through Mongoose's bundled copy of the MongoDB
+ * driver (the error class comes from a different module instance, so
+ * `instanceof` is false). The numeric E11000 code is stable across
+ * driver copies, so it is matched structurally as well. Nothing else is
+ * treated as a duplicate key.
  */
-async function createPaymentIdempotent(
+function isDuplicateKey(err: unknown): boolean {
+  if (isDuplicateKeyError(err)) return true;
+  return (
+    typeof err === "object" &&
+    err !== null &&
+    (err as { code?: unknown }).code === 11000
+  );
+}
+
+/** Existing Payment for an (orderId, tranId) pair, or null when none. */
+async function findExistingPayment(
+  orderId: string,
+  tranId: string,
+): Promise<IPayment | null> {
+  // Mongoose casts the string id to the schema's ObjectId type.
+  return Payment.findOne({ orderId, tranId }).lean();
+}
+
+type PaymentUpsertResult = { payment: IPayment; created: boolean };
+
+/**
+ * Atomic idempotent payment creation on the `payments` collection.
+ *
+ * Key: (orderId, tranId) — repeated/concurrent callbacks for the same
+ * transaction never insert a duplicate record. The sparse unique valId
+ * index provides an additional deduplication layer for validated
+ * attempts.
+ *
+ * The update is insert-only (`$setOnInsert`), so a document that already
+ * exists is returned untouched: an existing VALID payment — including
+ * its status and valId — is never overwritten, and Order documents are
+ * never touched by this helper.
+ *
+ * Handles MongoDB E11000 duplicate-key errors: after a concurrent race,
+ * the existing Payment is retrieved by (orderId, tranId) and returned
+ * with `created: false`. Unrelated database errors are re-thrown.
+ *
+ * Returns { payment, created } where `created` is true only when this
+ * call actually inserted a new document.
+ */
+export async function createPaymentIdempotent(
   orderId: string,
   tranId: string,
   status: string,
-  data: {
-    valId?: string;
-    amount: number;
-    currency: string;
-    cardType: string;
-    buyerEmail: string;
-    operatorEmail: string;
-    cropName: string;
-    batchId: string;
-  }
-): Promise<{ payment: IPayment; created: boolean }> {
-  const filter: any = { orderId, tranId };
-  const update: any = {
+  data: PaymentInsertData
+): Promise<PaymentUpsertResult> {
+  const filter = { orderId, tranId };
+  const update = {
     $setOnInsert: {
       orderId,
       tranId,
@@ -49,53 +90,68 @@ async function createPaymentIdempotent(
       buyerEmail: data.buyerEmail,
       operatorEmail: data.operatorEmail,
       cropName: data.cropName,
+      batchId: data.batchId,
       createdAt: new Date(),
     },
-    $set: {
-      valId: data.valId,
-      amount: data.amount,
-      currency: data.currency,
-      cardType: data.cardType,
-      buyerEmail: data.buyerEmail,
-      operatorEmail: data.operatorEmail,
-      cropName: data.cropName,
-    },
   };
-  try {
-    // $upsertedId is a Mongoose property available when a new doc is inserted.
-    // Use as any to bypass strict type checking.
-    const result: any = await Order.findOneAndUpdate(
-      filter,
-      update,
-      { new: true, upsert: true, setDefaultsOnInsert: true }
-    );
-    const created: boolean = !!result.$upsertedId;
-    return { payment: result as IPayment, created };
-  } catch (err: any) {
-    // Handle MongoDB E11000 duplicate-key error safely.
-    // After a concurrent upsert race, retrieve the existing record
-    // instead of creating a new one.
-    if (err.code === 11000) {
-      // Duplicate key: same (orderId, tranId) already exists.
-      // Retrieve the existing record and return it safely.
-      const existing: any = await Payment.findOne({
-        orderId: new (require('mongoose').Types).ObjectId(orderId),
-        tranId,
-      }).lean();
-      if (existing) {
-        return { payment: existing as IPayment, created: false };
-      }
-      // If not found (shouldn't happen), retry the upsert once.
-      const result: any = await Order.findOneAndUpdate(
-        filter,
-        update,
-        { new: true, upsert: true, setDefaultsOnInsert: true }
-      );
-      const created: boolean = !!result.$upsertedId;
-      return { payment: result as IPayment, created };
+
+  /**
+   * One upsert attempt against the Payment model.
+   * `includeResultMetadata` exposes the driver's `lastErrorObject`:
+   * `updatedExisting === false` means a brand-new document was inserted.
+   */
+  const upsertOnce = async (): Promise<PaymentUpsertResult> => {
+    const result = await Payment.findOneAndUpdate(filter, update, {
+      upsert: true,
+      returnDocument: "after",
+      setDefaultsOnInsert: true,
+      includeResultMetadata: true,
+    });
+    const payment = result.value;
+    if (payment) {
+      const created: boolean = result.lastErrorObject?.updatedExisting === false;
+      return { payment, created };
     }
-    // Re-throw unrelated database errors.
-    throw err;
+    // Defensive: an upsert always yields a document. If the driver
+    // reported none, return the record that must exist instead of null.
+    const existing = await findExistingPayment(orderId, tranId);
+    if (existing) return { payment: existing, created: false };
+    throw new HttpError(
+      500,
+      "INTERNAL_ERROR",
+      "Payment record could not be created."
+    );
+  };
+
+  try {
+    return await upsertOnce();
+  } catch (err) {
+    // Only E11000 is recoverable here; every other database error
+    // (network, cast, validation, ...) is re-thrown untouched.
+    if (!isDuplicateKey(err)) throw err;
+
+    // Duplicate-key race: a concurrent callback inserted (orderId,
+    // tranId) first. Return that existing Payment, unchanged.
+    const existing = await findExistingPayment(orderId, tranId);
+    if (existing) return { payment: existing, created: false };
+
+    // The E11000 did not come from the (orderId, tranId) index (e.g.
+    // the sparse unique valId index): retry the upsert exactly once.
+    try {
+      return await upsertOnce();
+    } catch (retryErr) {
+      if (!isDuplicateKey(retryErr)) throw retryErr;
+      const afterRetry = await findExistingPayment(orderId, tranId);
+      if (afterRetry) return { payment: afterRetry, created: false };
+      // Second duplicate-key race with no matching Payment to return:
+      // surface it as a client-safe 409 instead of letting a raw driver
+      // error escape, and never swallow it silently.
+      throw new HttpError(
+        409,
+        "DUPLICATE_VALUE",
+        "A payment with these unique values already exists."
+      );
+    }
   }
 }
 

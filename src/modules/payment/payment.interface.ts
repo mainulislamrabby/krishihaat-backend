@@ -11,10 +11,13 @@ import type { Types } from "mongoose";
  * values, NOT Payment.status values. Payment.status contains exactly
  * VALID, FAILED, CANCELLED.
  *
- * Multiple attempts for the same order are allowed: `tranId` is NOT
- * unique, and `orderId` has no unique index (several payment records
- * may exist per order). `valId` is unique (sparse) to make callback
- * processing idempotent for gateway-validated attempts only.
+ * Multiple attempts for the same order are allowed: `tranId` alone is
+ * NOT unique and `orderId` has no unique index (several payment records
+ * may exist per order, one per transaction). The PAIR (orderId, tranId)
+ * is unique — enforced by a unique index on the collection — so the same
+ * transaction can never produce two records. `valId` is unique (sparse)
+ * to make callback processing idempotent for gateway-validated attempts
+ * only.
  */
 
 /** Exactly the allowed Payment.status values. */
