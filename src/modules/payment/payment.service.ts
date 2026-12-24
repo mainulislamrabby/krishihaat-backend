@@ -1,7 +1,9 @@
 import { Payment } from "./payment.model.js";
 import { type IPayment } from "./payment.interface.js";
 import { Order } from "../order/order.model.js";
+import { Batch } from "../batch/batch.model.js";
 import { HttpError, isDuplicateKeyError } from "../../errors.js";
+import mongoose from "mongoose";
 import SSLCommerzPayment from "sslcommerz-lts";
 
 /** Find an Order by its server-stored tranId. */
@@ -82,7 +84,12 @@ export async function createPaymentIdempotent(
     $setOnInsert: {
       orderId,
       tranId,
-      valId: data.valId,
+      // valId exists only for gateway-validated attempts. The sparse
+      // unique index must never see empty/null placeholders for
+      // FAILED/CANCELLED records, so the key is omitted entirely when
+      // no valId is supplied (undefined would otherwise reach the
+      // driver and be serialized as null).
+      ...(data.valId ? { valId: data.valId } : {}),
       amount: data.amount,
       currency: data.currency,
       status,
@@ -155,6 +162,216 @@ export async function createPaymentIdempotent(
   }
 }
 
+/**
+ * Outcome of finalizing a VALID payment against its Order + Batch.
+ *
+ * - "confirmed":         THIS call deducted inventory and confirmed the
+ *                        order (only possible once per order).
+ * - "already_finalized": the order is already paid — idempotent success,
+ *                        inventory was NOT touched.
+ * - "refund_pending":    payment validated but the harvest is unavailable
+ *                        — no deduction, order cancelled, refund pending.
+ * - "unchanged":         the order is not in a finalizable state (never
+ *                        reopened), left exactly as it was.
+ */
+export type PaymentFinalization = {
+  state: "confirmed" | "already_finalized" | "refund_pending" | "unchanged";
+  orderStatus: string;
+  paymentStatus: string;
+};
+
+/**
+ * Thrown INSIDE the finalization transaction when the order changed under
+ * us, so `withTransaction` aborts and the inventory `$inc` is rolled back.
+ * It deliberately carries no `TransientTransactionError` label, therefore
+ * the driver never retries it.
+ */
+class FinalizationRaceError extends Error {
+  constructor() {
+    super("Order state changed concurrently; inventory deduction rolled back.");
+    this.name = "FinalizationRaceError";
+  }
+}
+
+/** Map an order's authoritative state onto a finalization outcome. */
+function outcomeForOrder(order: {
+  status: string;
+  paymentStatus: string;
+}): PaymentFinalization {
+  // Already paid (confirmed → dispatched → delivered): finalized before.
+  if (order.paymentStatus === "paid") {
+    return {
+      state: "already_finalized",
+      orderStatus: order.status,
+      paymentStatus: order.paymentStatus,
+    };
+  }
+  // Cancelled with a refund pending (either our refund path or the batch
+  // sync contract) — never reopened, reported as refund pending.
+  if (order.status === "cancelled" && order.paymentStatus === "refund_pending") {
+    return {
+      state: "refund_pending",
+      orderStatus: order.status,
+      paymentStatus: order.paymentStatus,
+    };
+  }
+  return {
+    state: "unchanged",
+    orderStatus: order.status,
+    paymentStatus: order.paymentStatus,
+  };
+}
+
+/**
+ * Ensure the Payment record of this transaction has status `VALID`.
+ *
+ * An already-VALID record is returned untouched (a VALID payment is NEVER
+ * changed to FAILED/CANCELLED, and repeated callbacks never rewrite it).
+ * Only a non-VALID record — possible from an earlier attempt — is upgraded
+ * once, after full gateway validation.
+ */
+async function ensureValidPayment(payment: IPayment): Promise<IPayment> {
+  if (payment.status === "VALID") return payment;
+  const upgraded = await Payment.findOneAndUpdate(
+    { _id: payment._id, status: { $ne: "VALID" } },
+    { $set: { status: "VALID" } },
+    { returnDocument: "after" },
+  );
+  return upgraded ?? payment;
+}
+
+/**
+ * Finalize a fully validated payment (Task 14, Step 5).
+ *
+ * Verifies the payment↔order relationship, then — for a still pending and
+ * unpaid order — performs the conditional inventory deduction and the order
+ * transition in ONE MongoDB transaction:
+ *
+ *   1. Batch.findOneAndUpdate(
+ *        { _id, status: "open", availableKg: { $gte: quantityKg } },
+ *        { $inc: { availableKg: -quantityKg } },
+ *        { returnDocument: "after", session })
+ *      — atomic; can never drive availableKg below zero and never runs
+ *        outside a validated payment.
+ *   2. Order.findOneAndUpdate(
+ *        { _id, status: "pending", paymentStatus: "unpaid" },
+ *        { $set: { status|paymentStatus } },
+ *        { returnDocument: "after", session })
+ *      — single-winner conditional claim. If it matches nothing, the
+ *        transaction is aborted so the deduction in (1) is rolled back:
+ *        inventory can never be deducted without the order update.
+ *
+ * Repeated/concurrent callbacks are idempotent: the first one wins the
+ * order claim, every other one either sees a paid order (no-op) or loses
+ * the claim and rolls back.
+ */
+export async function finalizeValidatedPayment(
+  orderId: string,
+  payment: IPayment,
+): Promise<PaymentFinalization> {
+  // 1. Load the associated Order fresh — never trust the callback's copy.
+  const order = await Order.findById(orderId).lean();
+  if (!order) {
+    throw new HttpError(404, "ORDER_NOT_FOUND", "Order not found.");
+  }
+
+  // 2. Verify the order ↔ payment relationship before touching anything.
+  const mismatch =
+    String(payment.orderId) !== String(order._id) ||
+    payment.tranId !== order.tranId ||
+    payment.amount !== order.totalAmount ||
+    (payment.batchId != null && String(payment.batchId) !== String(order.batchId));
+  if (mismatch) {
+    throw new HttpError(
+      409,
+      "PAYMENT_ORDER_MISMATCH",
+      "Payment record does not match the order.",
+    );
+  }
+
+  // 3. Already paid (confirmed/dispatched/delivered) → idempotent success.
+  //    Inventory is NEVER touched again for a finalized order.
+  if (order.paymentStatus === "paid") return outcomeForOrder(order);
+
+  // 4. Only a pending + unpaid order may be finalized. Cancelled, failed,
+  //    dispatched, delivered and refund-pending orders are never reopened
+  //    and never deduct inventory.
+  if (order.status !== "pending" || order.paymentStatus !== "unpaid") {
+    return outcomeForOrder(order);
+  }
+
+  // 5. Atomic deduction + order transition — one transaction.
+  const session = await mongoose.startSession();
+  try {
+    const result = await session.withTransaction(
+      async (): Promise<PaymentFinalization> => {
+        // 5a. Conditional atomic deduction: only while the batch is still
+        //     open AND has enough stock. The `$gte` guard means `$inc`
+        //     can never make availableKg negative. No read-subtract-save.
+        const batch = await Batch.findOneAndUpdate(
+          {
+            _id: order.batchId,
+            status: "open",
+            availableKg: { $gte: order.quantityKg },
+          },
+          { $inc: { availableKg: -order.quantityKg } },
+          { returnDocument: "after", session },
+        );
+
+        if (batch) {
+          // 5b. Claim the order transition. The conditional filter is the
+          //     single-winner guard: a concurrent callback that already
+          //     finalized this order makes it match nothing.
+          const updated = await Order.findOneAndUpdate(
+            { _id: order._id, status: "pending", paymentStatus: "unpaid" },
+            { $set: { status: "confirmed", paymentStatus: "paid" } },
+            { returnDocument: "after", session },
+          );
+          if (!updated) {
+            // Lost the race → abort so the deduction in 5a is rolled back
+            // and can never outlive the order update.
+            throw new FinalizationRaceError();
+          }
+          return {
+            state: "confirmed",
+            orderStatus: updated.status,
+            paymentStatus: updated.paymentStatus,
+          };
+        }
+
+        // 5c. Inventory insufficient OR the batch is no longer orderable:
+        //     deduct NOTHING, keep the VALID payment, cancel the order and
+        //     flag the refund as pending.
+        const updated = await Order.findOneAndUpdate(
+          { _id: order._id, status: "pending", paymentStatus: "unpaid" },
+          { $set: { status: "cancelled", paymentStatus: "refund_pending" } },
+          { returnDocument: "after", session },
+        );
+        if (!updated) throw new FinalizationRaceError();
+        return {
+          state: "refund_pending",
+          orderStatus: updated.status,
+          paymentStatus: updated.paymentStatus,
+        };
+      },
+    );
+    if (result) return result;
+  } catch (err) {
+    // A lost race already rolled back (see 5b) — fall through to the
+    // authoritative re-read below. Everything else propagates untouched.
+    if (!(err instanceof FinalizationRaceError)) throw err;
+  } finally {
+    await session.endSession();
+  }
+
+  // 6. Race/abort recovery: report the order's real current state.
+  const current = await Order.findById(orderId).lean();
+  if (!current) {
+    throw new HttpError(404, "ORDER_NOT_FOUND", "Order not found.");
+  }
+  return outcomeForOrder(current);
+}
+
 /** Validate a transaction via SSLCommerz's Validation API.
  *  Requires a valId; if valId is missing or validation fails,
  *  the returned status will NOT be "SUCCESS".
@@ -170,6 +387,80 @@ async function validateGateway(valId: string): Promise<{ status: string; result:
     status: (result as { status?: string }).status ?? String(result),
     result,
   };
+}
+
+/** Full server-side verification outcome for one (order, valId) pair. */
+type GatewayVerification =
+  | { ok: true }
+  | { ok: false; status: number; code: string; message: string };
+
+/**
+ * Full trusted verification of a gateway transaction AGAINST A SPECIFIC
+ * ORDER (Task 14, Step 5).
+ *
+ * Used identically by the success callback and the IPN callback, so a
+ * Payment is created as VALID — and an order is finalized — only when
+ * the server-side SSLCommerz Validation API confirms ALL of:
+ *   - status === "SUCCESS"
+ *   - the returned tran_id is THIS order's tranId
+ *   - the returned amount equals THIS order's totalAmount
+ *   - the returned currency is BDT
+ *
+ * A valid val_id that belongs to a DIFFERENT transaction (or a different
+ * amount) therefore never validates against this order, and an
+ * unauthenticated callback can never move inventory on its own: only the
+ * Validation API response is read here — client-supplied fields are
+ * never consulted.
+ */
+async function verifyGatewayForOrder(
+  order: { tranId: string; totalAmount: number },
+  valId: string,
+): Promise<GatewayVerification> {
+  const { status: valStatus, result } = await validateGateway(valId);
+
+  if (valStatus !== "SUCCESS") {
+    return {
+      ok: false,
+      status: 400,
+      code: "VALIDATION_FAILED",
+      message: "SSLCommerz validation did not return SUCCESS.",
+    };
+  }
+
+  const returnedTranId: string = (result as { trx_id?: string })?.trx_id || "";
+  if (returnedTranId !== order.tranId) {
+    return {
+      ok: false,
+      status: 400,
+      code: "TRAN_ID_MISMATCH",
+      message: "SSLCommerz returned tran_id does not match order tran_id.",
+    };
+  }
+
+  const returnedAmount: number = Number(
+    (result as { amount?: string })?.amount || "0",
+  );
+  if (returnedAmount !== order.totalAmount) {
+    return {
+      ok: false,
+      status: 400,
+      code: "AMOUNT_MISMATCH",
+      message: "SSLCommerz returned amount does not match order totalAmount.",
+    };
+  }
+
+  const returnedCurrency: string =
+    (result as { currency?: string })?.currency || "";
+  if (returnedCurrency !== "BDT") {
+    return {
+      ok: false,
+      status: 400,
+      code: "WRONG_CURRENCY",
+      message: "SSLCommerz returned currency is not BDT.",
+    };
+  }
+
+  return { ok: true };
 }
 
 /** Parse the SSLCommerz callback body (application/x-www-form-urlencoded). */
@@ -213,11 +504,17 @@ const callbackHandlers = {
    *  Repeated callbacks are idempotent via the (orderId, tranId) upsert key.
    *  Status is set only on insert; the first record's status is never
    *  overwritten by a concurrent callback.
+   *  After validation the order is finalized (Task 14, Step 5): confirmed
+   *  + paid with the inventory deducted atomically in one transaction, or
+   *  cancelled + refund_pending when the harvest is unavailable. Repeated
+   *  or concurrent callbacks never deduct inventory twice, and an already
+   *  paid order is never modified again.
    */
   success: async (req: any, res: any) => {
     try {
-      const { val_id, tran_id, status: cbStatus, amount, currency, card_type } =
-        parseCallbackBody(req.body);
+      // Body fields are parsed/validated only — never trusted: every
+      // decision below comes from the server-side Validation API.
+      const { val_id, tran_id, card_type } = parseCallbackBody(req.body);
 
       // 1. Find the order by its server-stored tranId.
       const order: any = await findOrderByTranId(tran_id);
@@ -225,31 +522,16 @@ const callbackHandlers = {
         return res.status(404).json({ error: "ORDER_NOT_FOUND", message: "Order not found." });
       }
 
-      // 2. Call SSLCommerz Validation API — trusted gateway verification.
-      const { status: valStatus, result } = await validateGateway(val_id);
-
-      // 3. Verification must return SUCCESS; otherwise abort without
-      //    creating a Payment record or modifying the Order.
-      if (valStatus !== "SUCCESS") {
-        return res.status(400).json({ error: "VALIDATION_FAILED", message: "SSLCommerz validation did not return SUCCESS." });
-      }
-
-      // 4. Verify returned tran_id exactly matches Order.tranId.
-      const returnedTranId: any = (result as { trx_id?: string })?.trx_id || "";
-      if (returnedTranId !== order.tranId) {
-        return res.status(400).json({ error: "TRAN_ID_MISMATCH", message: "SSLCommerz returned tran_id does not match order tran_id." });
-      }
-
-      // 5. Verify returned amount exactly matches Order.totalAmount.
-      const returnedAmount: any = Number((result as { amount?: string })?.amount || "0");
-      if (returnedAmount !== order.totalAmount) {
-        return res.status(400).json({ error: "AMOUNT_MISMATCH", message: "SSLCommerz returned amount does not match order totalAmount." });
-      }
-
-      // 6. Verify returned currency is BDT.
-      const returnedCurrency: any = (result as { currency?: string })?.currency || "";
-      if (returnedCurrency !== "BDT") {
-        return res.status(400).json({ error: "WRONG_CURRENCY", message: "SSLCommerz returned currency is not BDT." });
+      // 2.-6. Full trusted verification against THIS order — the server
+      //    side Validation API only (status SUCCESS, tran_id, amount,
+      //    BDT currency), identical for success and IPN callbacks. A
+      //    valid val_id from a different transaction never passes.
+      //    On any failure: no Payment record, no Order change.
+      const verification = await verifyGatewayForOrder(order, val_id);
+      if (!verification.ok) {
+        return res
+          .status(verification.status)
+          .json({ error: verification.code, message: verification.message });
       }
 
       // 7. Create Payment record idempotently — only after all trusted
@@ -272,12 +554,32 @@ const callbackHandlers = {
         }
       );
 
+      // 8. Ensure this transaction's Payment record is VALID (a VALID
+      //    record is never downgraded; repeated calls are a no-op).
+      const validPayment = await ensureValidPayment(payment);
+
+      // 9. Finalize: verify the order ↔ payment relationship, then
+      //    confirm the order and atomically deduct inventory in one
+      //    transaction. Idempotent — repeated/concurrent success
+      //    callbacks deduct inventory at most once.
+      const finalization = await finalizeValidatedPayment(
+        String(order._id),
+        validPayment,
+      );
+
       return res.status(200).json({
         success: true,
-        message: "Payment validated",
+        message:
+          finalization.state === "refund_pending"
+            ? "Payment validated, but the harvest is no longer available. A refund is pending."
+            : finalization.state === "unchanged"
+              ? "Payment validated. The order was not modified."
+              : "Payment validated",
         data: {
-          paymentId: String(payment._id),
+          paymentId: String(validPayment._id),
           orderTranId: order.tranId,
+          orderStatus: finalization.orderStatus,
+          paymentStatus: finalization.paymentStatus,
         },
       });
     } catch (err: any) {
@@ -355,19 +657,27 @@ const callbackHandlers = {
     }
   },
 
-  /** IPN callback.
-   *  - Validate transactions server-side.
-   *  - Reuse the same validation and processing logic.
-   *  - Do not independently create duplicate payment records.
-   *  - IPN and success callback for the same transaction must be
-   *    idempotent.
-   *  - Uses (orderId, tranId) upsert key; status is set only on insert,
-   *    so the first record's status is preserved against concurrent callbacks.
+  /** IPN callback (Task 14, Step 5).
+   *  - Fully validates the transaction server-side EXACTLY like the
+   *    success callback (`verifyGatewayForOrder`: status SUCCESS +
+   *    tran_id + amount + BDT, all against THIS order). An IPN is
+   *    unauthenticated input: without that verification nothing is
+   *    created and the Order/Batch are never touched.
+   *  - Uses the (orderId, tranId) upsert key; status is set only on
+   *    insert, so the first record's status is preserved against
+   *    concurrent callbacks and no duplicate record can be created.
+   *  - Runs the same order finalization as the success callback
+   *    (confirm + atomic inventory deduction, or cancel + refund
+   *    pending), so IPN and success callback stay mutually idempotent:
+   *    whichever verified callback arrives first finalizes, the rest
+   *    are no-ops and never deduct inventory twice.
+   *  - An existing VALID Payment is never rewritten; it is finalized
+   *    only on a fully verified request, so a later valid callback can
+   *    always complete a payment that failed mid-finalization.
    */
   ipn: async (req: any, res: any) => {
     try {
-      const { val_id, tran_id, status: cbStatus, amount, currency, card_type } =
-        parseCallbackBody(req.body);
+      const { val_id, tran_id, card_type } = parseCallbackBody(req.body);
 
       // 1. Find the order by its server-stored tranId.
       const order: any = await findOrderByTranId(tran_id);
@@ -375,56 +685,95 @@ const callbackHandlers = {
         return res.status(200).json({ received: true, message: "Unknown transaction." });
       }
 
-      // 2. Run server-side validation if val_id is present.
-      let valStatus: string = "";
+      // 2. Full server-side verification against THIS order — identical
+      //    to the success callback. An unverified IPN creates nothing
+      //    and never touches the Order or Batch.
+      let verification: GatewayVerification = {
+        ok: false,
+        status: 400,
+        code: "VALIDATION_FAILED",
+        message: "SSLCommerz validation was not performed.",
+      };
       if (val_id) {
-        const { status: vs } = await validateGateway(val_id);
-        valStatus = vs;
+        verification = await verifyGatewayForOrder(order, val_id);
       }
 
-      // 3. Idempotency check: if a VALID Payment already exists for this
-      //    (order, tran) transaction, skip — IPN and success callback
-      //    for the same transaction must be idempotent.
+      // 3. Idempotency: a VALID Payment for this (order, tran) already
+      //    exists — never create a duplicate, never rewrite it.
+      //    Finalization still runs (a previous callback may have created
+      //    the Payment but failed before finalizing), but ONLY on a
+      //    fully verified request, so unauthenticated input can never
+      //    move inventory or transition the order.
       const existingValid: any = await Payment.findOne({
         orderId: String(order._id),
         tranId: order.tranId,
         status: "VALID",
       }).lean();
       if (existingValid) {
-        return res.status(200).json({ received: true, message: "Already processed." });
+        if (!verification.ok) {
+          return res.status(200).json({ received: true, message: "Already processed." });
+        }
+        const finalization = await finalizeValidatedPayment(
+          String(order._id),
+          existingValid,
+        );
+        return res.status(200).json({
+          received: true,
+          message: "Already processed.",
+          orderStatus: finalization.orderStatus,
+          paymentStatus: finalization.paymentStatus,
+        });
       }
 
-      // 4. Create appropriate Payment record based on verified result.
-      //    Only create a VALID Payment when server-side validation returns
-      //    SUCCESS.  Otherwise, do NOT create a FAILED/CANCELLED Payment
-      //    record or modify the Order — leave them unchanged.  The
-      //    (orderId, tranId) upsert key ensures that the first record's
-      //    status is preserved and no conflicting record can be created.
-      if (valStatus === "SUCCESS" || cbStatus === "SUCCESS" || cbStatus === "success") {
-        const { payment } = await createPaymentIdempotent(
-          String(order._id),
-          order.tranId,
-          "VALID",
-          {
-            valId: val_id,
-            amount: order.totalAmount,
-            currency: "BDT",
-            cardType: card_type || "",
-            buyerEmail: order.buyerEmail,
-            operatorEmail: order.operatorEmail,
-            cropName: order.cropName,
-            batchId: String(order.batchId),
-          }
-        );
-        return res.status(200).json({ success: true, paymentId: String(payment._id), message: "IPN processed as VALID." });
-      } else {
-        // Do NOT create a FAILED/CANCELLED Payment record or modify the
-        // Order when verification cannot confirm SUCCESS. Leave the Order
-        // and Payment records unchanged.  The (orderId, tranId) upsert
-        // key ensures no conflicting record is created.
-        return res.status(200).json({ received: true, message: "Unverified transaction — no Payment created." });
+      // 4. Create the VALID Payment only after full verification — the
+      //    same rule as the success callback. Unverified IPNs create no
+      //    Payment and leave the Order unchanged (never a FAILED /
+      //    CANCELLED record either).
+      if (!verification.ok) {
+        return res
+          .status(200)
+          .json({ received: true, message: "Unverified transaction — no Payment created." });
       }
+
+      const { payment } = await createPaymentIdempotent(
+        String(order._id),
+        order.tranId,
+        "VALID",
+        {
+          valId: val_id,
+          amount: order.totalAmount,
+          currency: "BDT",
+          cardType: card_type || "",
+          buyerEmail: order.buyerEmail,
+          operatorEmail: order.operatorEmail,
+          cropName: order.cropName,
+          batchId: String(order.batchId),
+        },
+      );
+
+      // 5. Finalize exactly like the success callback (same transaction,
+      //    same single-winner guard): confirm + deduct, or cancel +
+      //    refund pending. Concurrent IPN/success callbacks for the same
+      //    transaction therefore deduct inventory at most once.
+      const validPayment = await ensureValidPayment(payment);
+      const finalization = await finalizeValidatedPayment(
+        String(order._id),
+        validPayment,
+      );
+      return res.status(200).json({
+        success: true,
+        paymentId: String(validPayment._id),
+        message:
+          finalization.state === "refund_pending"
+            ? "IPN processed as VALID — harvest unavailable, refund pending."
+            : "IPN processed as VALID.",
+        orderStatus: finalization.orderStatus,
+        paymentStatus: finalization.paymentStatus,
+      });
     } catch (err: any) {
+      if (err instanceof HttpError) {
+        return res.status(err.status).json({ error: err.code, message: err.message });
+      }
       console.error("IPN callback error:", err);
       return res.status(500).json({ error: "INTERNAL_ERROR", message: "Something went wrong." });
     }

@@ -5,8 +5,8 @@ import type { BatchStatus } from "../batch/batch.interface.js";
 /**
  * Admin dashboard data access (Task 19).
  *
- * Reads only the existing `user`, `crops`, `batches`, `orders` (and `payments`
- * if/when Task 14 creates it) collections of the shared `krishihaat` database.
+ * Reads only the existing `user`, `crops`, `batches`, `orders` and `payments`
+ * collections of the shared `krishihaat` database.
  * Better Auth's `user` collection IS the application's users collection;
  * every user response is mapped through an explicit field whitelist so no
  * password hash, token, or session field can ever leave the server.
@@ -386,9 +386,10 @@ function toPaymentDto(doc: Record<string, unknown>): AdminPaymentDto {
 }
 
 /**
- * Real payment records only. While Task 14 is deferred there is no `payments`
- * collection, so this returns an explicit integration-pending state with zero
- * revenue and no fabricated transactions.
+ * Real payment records only. Revenue aggregates over `status: "VALID"`
+ * payments; while no `payments` collection exists yet this returns an
+ * explicit integration-pending state with zero revenue and no fabricated
+ * transactions.
  */
 export async function listAdminPayments(opts: { page: number; limit: number }) {
   const totals = await validPaymentTotals();
@@ -402,8 +403,6 @@ export async function listAdminPayments(opts: { page: number; limit: number }) {
     total: totals.validPaymentCount,
     page: opts.page,
     limit: opts.limit,
-    // Real payment list length is unknown until Task 14 defines its schema;
-    // only the VALID payment aggregate count is reported here.
     totalPages: 1,
   };
 
