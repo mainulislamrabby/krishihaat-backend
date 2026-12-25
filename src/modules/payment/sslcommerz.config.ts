@@ -37,6 +37,37 @@ function parseBooleanFlag(raw: string, name: string): boolean {
   );
 }
 
+/**
+ * Public frontend origin for post-callback browser redirects
+ * (Task 14, Step 6).
+ *
+ * Resolution order (approved plan): `FRONTEND_BASE_URL` →
+ * `CORS_ORIGIN` → `BETTER_AUTH_URL`. Returns `null` when none of them
+ * is a valid absolute http(s) URL — callers then fall back to their
+ * JSON response instead of redirecting (never crashes processing).
+ * Values are never logged or returned to clients.
+ */
+export function loadFrontendBaseUrl(): string | null {
+  const candidates = [
+    process.env.FRONTEND_BASE_URL,
+    process.env.CORS_ORIGIN,
+    process.env.BETTER_AUTH_URL,
+  ];
+  for (const raw of candidates) {
+    const value = typeof raw === "string" ? raw.trim() : "";
+    if (value === "") continue;
+    try {
+      const url = new URL(value);
+      if (url.protocol === "http:" || url.protocol === "https:") {
+        return value.replace(/\/+$/, "");
+      }
+    } catch {
+      // Not an absolute URL — try the next fallback.
+    }
+  }
+  return null;
+}
+
 /** Load and validate the SSLCommerz configuration. Throws HttpError on any problem. */
 export function loadSslCommerzConfig(): SslCommerzConfig {
   const storeId = requireEnvValue("SSL_COMMERZ_STORE_ID");

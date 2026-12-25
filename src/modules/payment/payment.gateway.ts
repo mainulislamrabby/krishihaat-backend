@@ -9,6 +9,11 @@ import { HttpError } from "../../errors.js";
  * the trusted server-side snapshots. Client-supplied amount, tran_id,
  * status or identity is never used: the order's tranId and totalAmount
  * are the only transaction/amount values.
+ *
+ * Step 6 adds `queryGatewayTransaction()` — the official Order Query
+ * API (`merchantTransIDvalidationAPI.php`) through the installed
+ * `sslcommerz-lts` SDK's `transactionQueryByTransactionId`. It is the
+ * ONLY server-side verification source for fail/cancel callbacks.
  */
 
 /** The order fields needed to build the SSLCommerz init request. */
@@ -113,4 +118,168 @@ export async function initializePaymentGateway(
   }
 
   return (apiResponse as { GatewayPageURL: string }).GatewayPageURL;
+}
+
+// ---------------------------------------------------------------------------
+// Order Query API (Task 14, Step 6) — authoritative fail/cancel verification.
+// ---------------------------------------------------------------------------
+
+/**
+ * One `element[]` entry of the official Order Query API response
+ * (`GET merchantTransIDvalidationAPI.php?tran_id=…&format=json`).
+ *
+ * Documented fields only — `status` is documented with exactly four
+ * values (`VALID`, `VALIDATED`, `PENDING`, `FAILED`); the IPN status
+ * vocabulary (`CANCELLED`/`EXPIRED`/`UNATTEMPTED`) is NOT part of this
+ * API and is never assumed here.
+ */
+export type GatewayQueryElement = {
+  status: string;
+  tran_id?: string;
+  amount?: string | number;
+  currency?: string;
+  card_type?: string;
+  error?: string;
+};
+
+/**
+ * Normalized outcome of one Order Query API call:
+ * - `unavailable` (case C6): transport failure/timeout, or `APIConnect`
+ *   is not `DONE` (`INVALID_REQUEST`/`FAILED`/`INACTIVE`) — the query
+ *   proves nothing and callers must fail closed.
+ * - `no-record` (case C4): `APIConnect=DONE` but no transaction exists
+ *   against the tran_id — proves absence of a gateway record ONLY (it
+ *   is NOT evidence of failure or cancellation).
+ * - `elements` (cases C1/C2/C3/C5): at least one transaction was
+ *   returned; classification happens against the documented statuses.
+ */
+export type GatewayQueryOutcome =
+  | { kind: "unavailable"; reason: string }
+  | { kind: "no-record" }
+  | { kind: "elements"; elements: GatewayQueryElement[] };
+
+/** Per-attempt timeout for the gateway query (the SDK has none). */
+const QUERY_TIMEOUT_MS = 10_000;
+
+/** Total attempts against the query API (one retry on transport errors). */
+const QUERY_ATTEMPTS = 2;
+
+/** Reject after `ms` so a hung socket can never stall a callback. */
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(
+      () => reject(new Error("Gateway query timed out.")),
+      ms,
+    );
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
+/**
+ * Query the gateway's authoritative transaction state by our tran_id.
+ *
+ * Uses ONLY the installed SDK's `transactionQueryByTransactionId`
+ * (official Order Query API). Never throws: every failure mode is
+ * normalized to `{ kind: "unavailable" }` so callers fail closed.
+ * Store credentials stay on the server and are never logged.
+ */
+export async function queryGatewayTransaction(
+  tranId: string,
+): Promise<GatewayQueryOutcome> {
+  let lastReason = "Gateway query failed.";
+
+  for (let attempt = 0; attempt < QUERY_ATTEMPTS; attempt += 1) {
+    try {
+      const config = loadSslCommerzConfig();
+      const sslcz = new SSLCommerzPayment(
+        config.storeId,
+        config.storePassword,
+        config.isLive,
+      );
+      const raw: unknown = await withTimeout(
+        sslcz.transactionQueryByTransactionId({ tran_id: tranId }),
+        QUERY_TIMEOUT_MS,
+      );
+
+      // The SDK's fetch helper resolves with an Error object instead of
+      // rejecting when the HTTP call or JSON parsing fails.
+      if (raw instanceof Error) {
+        lastReason = raw.message || "Gateway query transport error.";
+        continue;
+      }
+      if (!raw || typeof raw !== "object") {
+        lastReason = "Gateway query returned an unexpected payload.";
+        continue;
+      }
+
+      const body = raw as {
+        APIConnect?: unknown;
+        no_of_trans_found?: unknown;
+        element?: unknown;
+      };
+      const apiConnect =
+        typeof body.APIConnect === "string" ? body.APIConnect : "";
+
+      if (apiConnect !== "DONE") {
+        // INVALID_REQUEST / FAILED / INACTIVE / unknown → case C6.
+        return {
+          kind: "unavailable",
+          reason: `APIConnect=${apiConnect || "unknown"}`,
+        };
+      }
+
+      const count = Number(body.no_of_trans_found);
+      if (
+        !Number.isFinite(count) ||
+        count <= 0 ||
+        !Array.isArray(body.element) ||
+        body.element.length === 0
+      ) {
+        // Case C4 — the gateway holds no record for this tran_id.
+        return { kind: "no-record" };
+      }
+
+      const elements: GatewayQueryElement[] = [];
+      for (const entry of body.element) {
+        if (!entry || typeof entry !== "object") continue;
+        const record = entry as Record<string, unknown>;
+        elements.push({
+          status: typeof record.status === "string" ? record.status : "",
+          tran_id: typeof record.tran_id === "string" ? record.tran_id : "",
+          amount:
+            typeof record.amount === "string" ||
+            typeof record.amount === "number"
+              ? record.amount
+              : undefined,
+          currency:
+            typeof record.currency === "string" ? record.currency : undefined,
+          card_type:
+            typeof record.card_type === "string" ? record.card_type : undefined,
+          error: typeof record.error === "string" ? record.error : undefined,
+        });
+      }
+      if (elements.length === 0) {
+        // Rows present but none interpretable → fail closed (C6), never
+        // assume the transaction failed.
+        return {
+          kind: "unavailable",
+          reason: "Gateway query returned no interpretable elements.",
+        };
+      }
+      return { kind: "elements", elements };
+    } catch (err) {
+      lastReason = err instanceof Error ? err.message : "Gateway query failed.";
+    }
+  }
+
+  return { kind: "unavailable", reason: lastReason };
 }

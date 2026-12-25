@@ -5,6 +5,11 @@ import { Batch } from "../batch/batch.model.js";
 import { HttpError, isDuplicateKeyError } from "../../errors.js";
 import mongoose from "mongoose";
 import SSLCommerzPayment from "sslcommerz-lts";
+import {
+  queryGatewayTransaction,
+  type GatewayQueryElement,
+} from "./payment.gateway.js";
+import { loadFrontendBaseUrl } from "./sslcommerz.config.js";
 
 /** Find an Order by its server-stored tranId. */
 async function findOrderByTranId(tranId: string): Promise<any | null> {
@@ -496,6 +501,658 @@ function parseCallbackBody(body: any): {
   return { val_id, tran_id, status, amount, currency, card_type };
 }
 
+// ---------------------------------------------------------------------------
+// Callback response helpers — content negotiation (Task 14, Step 6).
+//
+// Browser form callbacks (Accept: text/html) receive an HTTP 303
+// redirect to the frontend result route; every other caller (tools,
+// tests, API clients) keeps the exact JSON response behaviour.
+// IPN never uses these helpers — it stays JSON-only, unchanged.
+// ---------------------------------------------------------------------------
+
+type CallbackPage = "success" | "fail" | "cancel";
+
+/** True only for browser navigations that accept HTML. */
+function wantsHtml(req: any): boolean {
+  const accept = req?.headers?.accept;
+  return typeof accept === "string" && accept.toLowerCase().includes("text/html");
+}
+
+/** Absolute frontend result URL, or null when no frontend origin is configured. */
+function resultLocation(page: CallbackPage, tranId?: string): string | null {
+  const base = loadFrontendBaseUrl();
+  if (!base) return null;
+  const query = tranId ? `?tran_id=${encodeURIComponent(tranId)}` : "";
+  return `${base}/payment/${page}${query}`;
+}
+
+/**
+ * Send a fail/cancel (or success) callback response.
+ * `redirect` is only used for HTML clients; JSON callers always get
+ * `httpStatus` + `json` unchanged. When no frontend origin is
+ * configured, everything falls back to JSON (never crashes).
+ */
+function sendCallbackResponse(
+  req: any,
+  res: any,
+  opts: {
+    httpStatus: number;
+    json: Record<string, unknown>;
+    redirect: CallbackPage | null;
+    tranId?: string;
+  },
+): void {
+  if (opts.redirect && wantsHtml(req)) {
+    const location = resultLocation(opts.redirect, opts.tranId);
+    if (location) {
+      res.redirect(303, location);
+      return;
+    }
+  }
+  res.status(opts.httpStatus).json(opts.json);
+}
+
+/**
+ * Success-callback response with the same content negotiation: browsers
+ * (Accept: text/html) are 303-redirected to the matching result page —
+ * `/payment/success` for a 2xx outcome, `/payment/fail` otherwise — and
+ * the page then derives the REAL state from the server. JSON callers
+ * receive the exact Step 5 response body, byte-for-byte.
+ */
+function sendSuccessCallbackResponse(
+  req: any,
+  res: any,
+  opts: { httpStatus: number; json: Record<string, unknown>; tranId?: string },
+): void {
+  if (wantsHtml(req)) {
+    const page: CallbackPage =
+      opts.httpStatus >= 200 && opts.httpStatus < 300 ? "success" : "fail";
+    const location = resultLocation(page, opts.tranId);
+    if (location) {
+      res.redirect(303, location);
+      return;
+    }
+  }
+  res.status(opts.httpStatus).json(opts.json);
+}
+
+/**
+ * Message-only audit line for callback decisions. Never includes
+ * credentials, tokens, callback payloads or gateway internals — only
+ * the reference ids, the matrix case and the action taken.
+ */
+function auditCallback(entry: Record<string, unknown>): void {
+  console.info("[payment-callback]", JSON.stringify(entry));
+}
+
+/**
+ * Read the ONLY callback field this handler acts on: `tran_id`
+ * (POST body, GET query tolerated as transport). Body `status`,
+ * `amount`, `currency` and `card_type` are never read — the endpoint
+ * name never classifies the transaction either (approved v4 matrix).
+ */
+function readTranId(req: any): string | null {
+  const body = req?.body;
+  const fromBody =
+    body && typeof body === "object" && !Array.isArray(body)
+      ? (body as Record<string, unknown>).tran_id
+      : undefined;
+  const fromQuery = req?.query?.tran_id;
+  const raw =
+    typeof fromBody === "string"
+      ? fromBody
+      : typeof fromQuery === "string"
+        ? fromQuery
+        : "";
+  const trimmed = raw.trim();
+  if (trimmed === "" || trimmed.length > 100) return null;
+  return trimmed;
+}
+
+// ---------------------------------------------------------------------------
+// Fail/cancel verification classification (approved v4 decision matrix).
+// The class is derived SOLELY from the authoritative Order Query API
+// result — never from the endpoint, never from callback fields.
+// ---------------------------------------------------------------------------
+
+type VerificationCase =
+  | "C1_PAID" // VALID/VALIDATED → success flow owns the order
+  | "C2_PENDING" // still in flight → keep pending
+  | "C3_FAILED" // authenticated FAILED transaction → guarded write
+  | "C4_NO_RECORD" // no gateway record → no writes, keep pending
+  | "C5_MISMATCH" // amount/currency/status anomaly → no writes
+  | "C6_UNAVAILABLE"; // query unavailable → fail closed, no writes
+
+type QueryVerdict = {
+  verificationCase: VerificationCase;
+  cardType: string;
+  detail: string;
+};
+
+/** Gateway amount matches the order total (missing/empty never matches). */
+function amountMatches(
+  element: GatewayQueryElement,
+  order: { totalAmount: number },
+): boolean {
+  const raw = element.amount;
+  if (typeof raw !== "string" && typeof raw !== "number") return false;
+  if (typeof raw === "string" && raw.trim() === "") return false;
+  const value = Number(raw);
+  return Number.isFinite(value) && value === order.totalAmount;
+}
+
+function currencyMatches(element: GatewayQueryElement): boolean {
+  return element.currency === "BDT";
+}
+
+/**
+ * Classify Order Query API elements for a specific order.
+ *
+ * C1 requires matching tran_id + amount + currency (a VALID element
+ * that does not match our order is an anomaly, not a payment).
+ * C3 requires EVERY matching element to be documented-FAILED with
+ * matching amount and currency — only then is a failure authenticated.
+ * Any undocumented status or identity mismatch → C5 (fail closed).
+ */
+function classifyQueryElements(
+  elements: GatewayQueryElement[],
+  order: { tranId: string; totalAmount: number },
+): QueryVerdict {
+  const matching = elements.filter(
+    (element) => (element.tran_id ?? "") === order.tranId,
+  );
+  if (matching.length === 0) {
+    return {
+      verificationCase: "C4_NO_RECORD",
+      cardType: "",
+      detail: "no element matched the order tran_id",
+    };
+  }
+
+  const identityOk = (element: GatewayQueryElement): boolean =>
+    amountMatches(element, order) && currencyMatches(element);
+
+  const success = matching.filter(
+    (element) => element.status === "VALID" || element.status === "VALIDATED",
+  );
+  const firstSuccess = success[0];
+  if (firstSuccess) {
+    return success.every(identityOk)
+      ? {
+          verificationCase: "C1_PAID",
+          cardType: firstSuccess.card_type ?? "",
+          detail: `status=${firstSuccess.status}`,
+        }
+      : {
+          verificationCase: "C5_MISMATCH",
+          cardType: "",
+          detail: "successful element did not match order amount/currency",
+        };
+  }
+
+  if (matching.some((element) => element.status === "PENDING")) {
+    return {
+      verificationCase: "C2_PENDING",
+      cardType: "",
+      detail: "transaction still pending",
+    };
+  }
+
+  const failed = matching.filter((element) => element.status === "FAILED");
+  const firstFailed = failed[0];
+  if (firstFailed && failed.length === matching.length) {
+    return failed.every(identityOk)
+      ? {
+          verificationCase: "C3_FAILED",
+          cardType: firstFailed.card_type ?? "",
+          detail: `FAILED x${failed.length}`,
+        }
+      : {
+          verificationCase: "C5_MISMATCH",
+          cardType: "",
+          detail: "FAILED element did not match order amount/currency",
+        };
+  }
+
+  // Only documented statuses are accepted; anything else is an anomaly.
+  const statuses = [...new Set(matching.map((element) => element.status))];
+  return {
+    verificationCase: "C5_MISMATCH",
+    cardType: "",
+    detail: `undocumented status value(s): ${statuses.join(",") || "empty"}`,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// C3 write — one MongoDB transaction over the two-document write set.
+// Batch inventory is NEVER in scope: failed/cancelled callbacks cannot
+// deduct stock (approved plan + assignment rule).
+// ---------------------------------------------------------------------------
+
+/**
+ * Thrown inside the transaction to abort it with a deterministic
+ * reason. Carries no `TransientTransactionError` label, so the driver
+ * never retries it. Every abort rolls back BOTH documents (or neither).
+ */
+class FailWriteAbort extends Error {
+  readonly reason: "record-exists" | "already-paid" | "state-changed";
+  constructor(reason: FailWriteAbort["reason"]) {
+    super(`Verified-failure write aborted: ${reason}`);
+    this.name = "FailWriteAbort";
+    this.reason = reason;
+  }
+}
+
+type FailWriteOutcome =
+  | { written: true }
+  | { written: false; reason: FailWriteAbort["reason"] };
+
+/**
+ * Persist a C3 (authenticated FAILED) result atomically:
+ *
+ *  1. in-transaction re-check — an existing Payment (VALID or FAILED)
+ *     aborts: existing records are never overwritten or reclassified;
+ *  2. conditional order transition `{pending, unpaid}` → `failed`
+ *     (single-winner; paid/confirmed orders can never be downgraded);
+ *     an already-`failed` order without a record takes the heal branch;
+ *  3. insert-only Payment (`$setOnInsert` on the unique
+ *     `(orderId, tranId)` key) — repeated callbacks are no-ops.
+ *
+ * Any failure aborts the transaction, so a half-written state
+ * (failed order without record, or record without failed order) is
+ * impossible.
+ */
+async function persistVerifiedFailure(
+  order: {
+    // `any` keeps Mongoose's FilterQuery overloads happy for the raw
+    // driver values passed through from `findOrderByTranId`.
+    _id: any;
+    tranId: string;
+    totalAmount: number;
+    buyerEmail: string;
+    operatorEmail: string;
+    cropName: string;
+    batchId: any;
+  },
+  cardType: string,
+): Promise<FailWriteOutcome> {
+  const session = await mongoose.startSession();
+  let outcome: FailWriteOutcome | undefined;
+  try {
+    await session.withTransaction(async () => {
+      // 1. Never touch an existing record (VALID stays VALID; an
+      //    existing FAILED record means this callback is a repeat).
+      const existing = await Payment.findOne({
+        orderId: order._id,
+        tranId: order.tranId,
+      })
+        .session(session)
+        .lean();
+      if (existing) {
+        throw new FailWriteAbort(
+          existing.status === "VALID" ? "already-paid" : "record-exists",
+        );
+      }
+
+      // 2. Conditional single-winner transition. `paymentStatus` stays
+      //    "unpaid"; the Batch collection is never touched here.
+      const updated = await Order.findOneAndUpdate(
+        { _id: order._id, status: "pending", paymentStatus: "unpaid" },
+        { $set: { status: "failed" } },
+        { returnDocument: "after", session },
+      );
+      if (!updated) {
+        const current = await Order.findOne({ _id: order._id })
+          .session(session)
+          .lean();
+        if (current && current.status === "failed") {
+          // Heal branch: an earlier verified run wrote `failed` but
+          // crashed before inserting the record — fall through to the
+          // insert-only step (exactly one record results).
+        } else if (
+          current &&
+          (current.paymentStatus === "paid" ||
+            current.status === "confirmed" ||
+            current.status === "dispatched" ||
+            current.status === "delivered")
+        ) {
+          throw new FailWriteAbort("already-paid");
+        } else {
+          throw new FailWriteAbort("state-changed");
+        }
+      }
+
+      // 3. Insert-only record; first status wins forever.
+      try {
+        await Payment.findOneAndUpdate(
+          { orderId: order._id, tranId: order.tranId },
+          {
+            $setOnInsert: {
+              orderId: order._id,
+              tranId: order.tranId,
+              amount: order.totalAmount,
+              currency: "BDT",
+              // A gateway-verified failure is recorded as FAILED no
+              // matter which callback endpoint triggered verification
+              // (approved v4 rule; CANCELLED is never fabricated).
+              status: "FAILED",
+              cardType: cardType || "",
+              buyerEmail: order.buyerEmail,
+              operatorEmail: order.operatorEmail,
+              cropName: order.cropName,
+              batchId: order.batchId,
+              createdAt: new Date(),
+            },
+          },
+          { upsert: true, session, setDefaultsOnInsert: true },
+        );
+      } catch (err) {
+        // Concurrent insert of the same (orderId, tranId) → abort; the
+        // winner already committed the consistent state.
+        if (isDuplicateKey(err)) throw new FailWriteAbort("record-exists");
+        throw err;
+      }
+
+      outcome = { written: true };
+    });
+  } catch (err) {
+    if (err instanceof FailWriteAbort) {
+      return { written: false, reason: err.reason };
+    }
+    throw err;
+  } finally {
+    await session.endSession();
+  }
+  return outcome ?? { written: false, reason: "state-changed" };
+}
+
+/** True when the order can never be failed again (paid lifecycle). */
+function isPaidOrder(order: { status: string; paymentStatus: string }): boolean {
+  return (
+    order.paymentStatus === "paid" ||
+    order.status === "confirmed" ||
+    order.status === "dispatched" ||
+    order.status === "delivered"
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Shared fail/cancel callback handler (approved v4 matrix).
+//
+// The fail and cancel endpoints are pure VERIFICATION TRIGGERS: the
+// endpoint name never determines the classification, and unauthenticated
+// callback fields are never read for decisions. Every outcome below is
+// derived from the credential-authenticated Order Query API.
+// ---------------------------------------------------------------------------
+
+async function handleVerificationCallback(
+  endpoint: "fail" | "cancel",
+  req: any,
+  res: any,
+): Promise<void> {
+  try {
+    const tranId = readTranId(req);
+    if (!tranId) {
+      auditCallback({ endpoint, case: "NO_TRAN_ID", action: "none" });
+      return sendCallbackResponse(req, res, {
+        httpStatus: 400,
+        json: {
+          error: "INVALID_INPUT",
+          message: 'Missing or invalid "tran_id".',
+        },
+        redirect: endpoint,
+      });
+    }
+
+    // 1. Find the order by its server-stored tranId.
+    const order: any = await findOrderByTranId(tranId);
+    if (!order) {
+      auditCallback({ endpoint, tranId, case: "ORDER_NOT_FOUND", action: "none" });
+      return sendCallbackResponse(req, res, {
+        httpStatus: 404,
+        json: { error: "ORDER_NOT_FOUND", message: "Order not found." },
+        redirect: endpoint,
+        tranId,
+      });
+    }
+
+    // 2. Stage-0 refuse-guard: a paid order or an existing VALID payment
+    //    is never downgraded or failed — the success/IPN flow owns it.
+    if (isPaidOrder(order)) {
+      auditCallback({
+        endpoint,
+        tranId,
+        orderId: String(order._id),
+        case: "ALREADY_PAID",
+        action: "none",
+      });
+      return sendCallbackResponse(req, res, {
+        httpStatus: 200,
+        json: {
+          received: true,
+          message: "Already paid — order left unchanged.",
+        },
+        redirect: "success",
+        tranId,
+      });
+    }
+    const validPayment = await Payment.findOne({
+      orderId: order._id,
+      tranId: order.tranId,
+      status: "VALID",
+    }).lean();
+    if (validPayment) {
+      auditCallback({
+        endpoint,
+        tranId,
+        orderId: String(order._id),
+        case: "VALID_PAYMENT_EXISTS",
+        action: "none",
+      });
+      return sendCallbackResponse(req, res, {
+        httpStatus: 200,
+        json: {
+          received: true,
+          message: "A validated payment already exists — order left unchanged.",
+        },
+        redirect: "success",
+        tranId,
+      });
+    }
+
+    // 3. Authoritative server-side verification (cases C1–C6).
+    const outcome = await queryGatewayTransaction(tranId);
+
+    if (outcome.kind === "unavailable") {
+      // C6 — fail closed: no writes, never assume failure.
+      auditCallback({
+        endpoint,
+        tranId,
+        orderId: String(order._id),
+        case: "C6_UNAVAILABLE",
+        detail: outcome.reason,
+        action: "none",
+      });
+      return sendCallbackResponse(req, res, {
+        httpStatus: 502,
+        json: {
+          error: "VERIFICATION_UNAVAILABLE",
+          message:
+            "Gateway verification is unavailable — no changes were made.",
+        },
+        redirect: endpoint,
+        tranId,
+      });
+    }
+
+    if (outcome.kind === "no-record") {
+      // C4 — absence of a gateway record is NOT proof of failure or
+      // cancellation: no writes, order stays pending/unpaid, and a
+      // later verified gateway result (success/IPN/FAILED) resolves it.
+      auditCallback({
+        endpoint,
+        tranId,
+        orderId: String(order._id),
+        case: "C4_NO_RECORD",
+        action: "none",
+      });
+      return sendCallbackResponse(req, res, {
+        httpStatus: 200,
+        json: {
+          received: true,
+          message:
+            "No gateway record for this transaction — order left pending.",
+        },
+        redirect: endpoint,
+        tranId,
+      });
+    }
+
+    const verdict = classifyQueryElements(outcome.elements, order);
+
+    if (verdict.verificationCase === "C3_FAILED") {
+      // The only path that ever writes. Record status is FAILED from
+      // the authenticated gateway result — regardless of endpoint.
+      const write = await persistVerifiedFailure(order, verdict.cardType);
+      if (write.written) {
+        auditCallback({
+          endpoint,
+          tranId,
+          orderId: String(order._id),
+          case: "C3_FAILED",
+          detail: verdict.detail,
+          action: "order→failed, record=FAILED",
+        });
+        return sendCallbackResponse(req, res, {
+          httpStatus: 200,
+          json: {
+            received: true,
+            message: "FAILED Payment recorded — order marked failed.",
+          },
+          redirect: endpoint,
+          tranId,
+        });
+      }
+
+      if (write.reason === "already-paid") {
+        auditCallback({
+          endpoint,
+          tranId,
+          orderId: String(order._id),
+          case: "C3_FAILED",
+          action: "aborted (already paid)",
+        });
+        return sendCallbackResponse(req, res, {
+          httpStatus: 200,
+          json: { received: true, message: "Already paid — order left unchanged." },
+          redirect: "success",
+          tranId,
+        });
+      }
+
+      // "record-exists" (idempotent repeat) or "state-changed": no
+      // writes happened. Report the ACTUAL order state, not the URL's.
+      const current: any = await findOrderByTranId(tranId);
+      const paidNow = current ? isPaidOrder(current) : false;
+      auditCallback({
+        endpoint,
+        tranId,
+        orderId: String(order._id),
+        case: "C3_FAILED",
+        action: `no write (${write.reason})`,
+      });
+      return sendCallbackResponse(req, res, {
+        httpStatus: 200,
+        json: {
+          received: true,
+          message:
+            write.reason === "record-exists"
+              ? "Already processed."
+              : "Order state changed — no changes were made.",
+        },
+        redirect: paidNow ? "success" : endpoint,
+        tranId,
+      });
+    }
+
+    // C1 / C2 / C5 — no database writes in any of these branches.
+    if (verdict.verificationCase === "C1_PAID") {
+      auditCallback({
+        endpoint,
+        tranId,
+        orderId: String(order._id),
+        case: "C1_PAID",
+        detail: verdict.detail,
+        action: "none (success/IPN flow owns the order)",
+      });
+      return sendCallbackResponse(req, res, {
+        httpStatus: 200,
+        json: {
+          received: true,
+          message:
+            "Gateway reports a successful payment — order left unchanged.",
+        },
+        // Redirect according to the callback endpoint (approved spec);
+        // the result page derives its state from the server anyway.
+        redirect: endpoint,
+        tranId,
+      });
+    }
+
+    if (verdict.verificationCase === "C2_PENDING") {
+      auditCallback({
+        endpoint,
+        tranId,
+        orderId: String(order._id),
+        case: "C2_PENDING",
+        action: "none (order left pending)",
+      });
+      return sendCallbackResponse(req, res, {
+        httpStatus: 200,
+        json: {
+          received: true,
+          message: "Transaction still pending — order left pending.",
+        },
+        redirect: endpoint,
+        tranId,
+      });
+    }
+
+    // C5 — amount/currency/status anomaly: no writes, log safely.
+    auditCallback({
+      endpoint,
+      tranId,
+      orderId: String(order._id),
+      case: "C5_MISMATCH",
+      detail: verdict.detail,
+      action: "none",
+    });
+    return sendCallbackResponse(req, res, {
+      httpStatus: 502,
+      json: {
+        error: "VERIFICATION_MISMATCH",
+        message: "Gateway response did not match this order — no changes were made.",
+      },
+      redirect: endpoint,
+      tranId,
+    });
+  } catch (err: any) {
+    if (err instanceof HttpError) {
+      return sendCallbackResponse(req, res, {
+        httpStatus: err.status,
+        json: { error: err.code, message: err.message },
+        redirect: endpoint,
+      });
+    }
+    console.error(`${endpoint} callback error:`, err);
+    return sendCallbackResponse(req, res, {
+      httpStatus: 500,
+      json: { error: "INTERNAL_ERROR", message: "Something went wrong." },
+      redirect: endpoint,
+    });
+  }
+}
+
 /** Callback handlers mapped by name. */
 const callbackHandlers = {
   /** SUCCESS callback.
@@ -519,7 +1176,11 @@ const callbackHandlers = {
       // 1. Find the order by its server-stored tranId.
       const order: any = await findOrderByTranId(tran_id);
       if (!order) {
-        return res.status(404).json({ error: "ORDER_NOT_FOUND", message: "Order not found." });
+        return sendSuccessCallbackResponse(req, res, {
+          httpStatus: 404,
+          json: { error: "ORDER_NOT_FOUND", message: "Order not found." },
+          tranId: tran_id,
+        });
       }
 
       // 2.-6. Full trusted verification against THIS order — the server
@@ -529,9 +1190,11 @@ const callbackHandlers = {
       //    On any failure: no Payment record, no Order change.
       const verification = await verifyGatewayForOrder(order, val_id);
       if (!verification.ok) {
-        return res
-          .status(verification.status)
-          .json({ error: verification.code, message: verification.message });
+        return sendSuccessCallbackResponse(req, res, {
+          httpStatus: verification.status,
+          json: { error: verification.code, message: verification.message },
+          tranId: tran_id,
+        });
       }
 
       // 7. Create Payment record idempotently — only after all trusted
@@ -567,94 +1230,62 @@ const callbackHandlers = {
         validPayment,
       );
 
-      return res.status(200).json({
-        success: true,
-        message:
-          finalization.state === "refund_pending"
-            ? "Payment validated, but the harvest is no longer available. A refund is pending."
-            : finalization.state === "unchanged"
-              ? "Payment validated. The order was not modified."
-              : "Payment validated",
-        data: {
-          paymentId: String(validPayment._id),
-          orderTranId: order.tranId,
-          orderStatus: finalization.orderStatus,
-          paymentStatus: finalization.paymentStatus,
+      return sendSuccessCallbackResponse(req, res, {
+        httpStatus: 200,
+        json: {
+          success: true,
+          message:
+            finalization.state === "refund_pending"
+              ? "Payment validated, but the harvest is no longer available. A refund is pending."
+              : finalization.state === "unchanged"
+                ? "Payment validated. The order was not modified."
+                : "Payment validated",
+          data: {
+            paymentId: String(validPayment._id),
+            orderTranId: order.tranId,
+            orderStatus: finalization.orderStatus,
+            paymentStatus: finalization.paymentStatus,
+          },
         },
+        tranId: order.tranId,
       });
     } catch (err: any) {
-      if (err instanceof HttpError) return res.status(err.status).json({ error: err.code, message: err.message });
+      if (err instanceof HttpError)
+        return sendSuccessCallbackResponse(req, res, {
+          httpStatus: err.status,
+          json: { error: err.code, message: err.message },
+        });
       console.error("Success callback error:", err);
-      return res.status(500).json({ error: "INTERNAL_ERROR", message: "Something went wrong." });
+      return sendSuccessCallbackResponse(req, res, {
+        httpStatus: 500,
+        json: { error: "INTERNAL_ERROR", message: "Something went wrong." },
+      });
     }
   },
 
-  /** FAIL callback.
-   *  Per requirements: never create a FAILED Payment record solely from
-   *  an unverified public callback.  A FAILED Payment requires independent
-   *  verification (e.g. SSLCommerz transaction-query API).  If independent
-   *   verification cannot be performed, leave the Order and Payment records
-   *  unchanged.
+  /** FAIL callback (Task 14, Step 6 — approved v4 matrix).
+   *  A pure verification trigger: the endpoint name never classifies the
+   *  transaction. The credential-authenticated Order Query API result is
+   *  the only source of truth — only an authenticated FAILED result with
+   *  matching amount/currency writes (order→failed + one FAILED Payment,
+   *  in one transaction; Batch excluded). VALID/VALIDATED, PENDING,
+   *  no-record, mismatch and unavailable outcomes perform ZERO writes.
+   *  Browser clients get an HTTP 303 redirect to /payment/fail; JSON
+   *  callers keep the JSON response.
    */
   fail: async (req: any, res: any) => {
-    try {
-      const { val_id, tran_id, status: cbStatus, amount, currency, card_type } =
-        parseCallbackBody(req.body);
-
-      // 1. Find the order by its server-stored tranId.
-      const order: any = await findOrderByTranId(tran_id);
-      if (!order) {
-        return res.status(404).json({ error: "ORDER_NOT_FOUND", message: "Order not found." });
-      }
-
-      // 2. Per requirements: FAILED Payment records must NOT be created solely
-      //    from an unverified public callback.  Independent verification is
-      //    required (e.g. SSLCommerz transaction-query API).  Since that API
-      //    is not called here, we abort and leave the Order and Payment
-      //    records unchanged.
-      return res.status(200).json({
-        received: true,
-        message: "FAILED Payment not created — independent verification required.",
-      });
-    } catch (err: any) {
-      if (err instanceof HttpError) return res.status(err.status).json({ error: err.code, message: err.message });
-      console.error("Fail callback error:", err);
-      return res.status(500).json({ error: "INTERNAL_ERROR", message: "Something went wrong." });
-    }
+    await handleVerificationCallback("fail", req, res);
   },
 
-  /** CANCEL callback.
-   *  Per requirements: never create a CANCELLED Payment record solely from
-   *  an unverified public callback.  A CANCELLED Payment requires independent
-   *  verification (e.g. SSLCommerz transaction query).  If independent
-   *  verification cannot be performed, leave the Order and Payment records
-   *  unchanged.
+  /** CANCEL callback (Task 14, Step 6 — approved v4 matrix).
+   *  Identical to the fail endpoint: a verification trigger only. An
+   *  authenticated FAILED result is recorded FAILED (never CANCELLED —
+   *  the gateway exposes no authenticated cancellation signal); every
+   *  other outcome performs ZERO writes. Browser clients get an HTTP
+   *  303 redirect to /payment/cancel; JSON callers keep JSON.
    */
   cancel: async (req: any, res: any) => {
-    try {
-      const { val_id, tran_id, status: cbStatus, amount, currency, card_type } =
-        parseCallbackBody(req.body);
-
-      // 1. Find the order by its server-stored tranId.
-      const order: any = await findOrderByTranId(tran_id);
-      if (!order) {
-        return res.status(404).json({ error: "ORDER_NOT_FOUND", message: "Order not found." });
-      }
-
-      // 2. Per requirements: CANCELLED Payment records must NOT be created
-      //    solely from an unverified public callback.  Independent verification
-      //    is required.  Since the handler does not perform independent
-      //    verification, we abort and leave the Order and any existing
-      //    Payment records unchanged.
-      return res.status(200).json({
-        received: true,
-        message: "CANCELLED Payment not created — independent verification required.",
-      });
-    } catch (err: any) {
-      if (err instanceof HttpError) return res.status(err.status).json({ error: err.code, message: err.message });
-      console.error("Cancel callback error:", err);
-      return res.status(500).json({ error: "INTERNAL_ERROR", message: "Something went wrong." });
-    }
+    await handleVerificationCallback("cancel", req, res);
   },
 
   /** IPN callback (Task 14, Step 5).
