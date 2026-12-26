@@ -22,3 +22,12 @@ export const AI_MAX_MESSAGE_CONTENT_CHARS = 2_000;
 
 /** Maximum total characters across all messages in one request. */
 export const AI_MAX_TOTAL_CONTENT_CHARS = 10_000;
+
+/** Maximum active crops included in the live catalog context. */
+export const AI_MAX_CONTEXT_CROPS = 100;
+
+/** Maximum open batches included in the live catalog context. */
+export const AI_MAX_CONTEXT_BATCHES = 20;
+
+/** Crop descriptions are truncated to this length in the context. */
+export const AI_CONTEXT_DESCRIPTION_CHARS = 200;

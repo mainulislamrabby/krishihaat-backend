@@ -28,3 +28,36 @@ export interface AiChatRequest {
 export interface AiChatResponse {
   reply: string;
 }
+
+/** One active crop included in the live catalog context. */
+export interface AiCropContext {
+  name: string;
+  category: string;
+  season: string;
+  description: string;
+}
+
+/** One open batch included in the live catalog context. */
+export interface AiBatchContext {
+  title: string;
+  cropName: string;
+  category: string;
+  district: string;
+  /** ISO-8601 harvest date. */
+  harvestDate: string;
+  pricePerKg: number;
+  minOrderKg: number;
+  availableKg: number;
+  deliveryCharge: number;
+  status: string;
+}
+
+/**
+ * Live catalog snapshot fetched server-side per request. Contains
+ * ONLY public listing fields — never operator emails, user details,
+ * orders or payments.
+ */
+export interface AiCatalogContext {
+  crops: AiCropContext[];
+  batches: AiBatchContext[];
+}
