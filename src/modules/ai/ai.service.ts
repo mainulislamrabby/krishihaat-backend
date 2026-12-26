@@ -58,6 +58,25 @@ const defaultCreateClient: GeminiClientFactory = (apiKey) =>
 /** Lazily cached default client, rebuilt if the configured key changes. */
 let cachedClient: { apiKey: string; client: GeminiClientLike } | null = null;
 
+/**
+ * Test-only factory override (see setGeminiClientFactoryForTests).
+ * Production code never sets this.
+ */
+let clientFactoryOverride: GeminiClientFactory | null = null;
+
+/**
+ * TEST SEAM: replace the Gemini client factory so route/service tests
+ * can stub Gemini without network calls or real credentials. Pass
+ * null to restore the default SDK-backed factory. Not used by any
+ * production code path other than getClient below.
+ */
+export function setGeminiClientFactoryForTests(
+  factory: GeminiClientFactory | null,
+): void {
+  clientFactoryOverride = factory;
+  cachedClient = null;
+}
+
 function resolveConfig(options: AskAssistantOptions): GeminiConfig {
   const apiKey = (options.apiKey ?? process.env.GEMINI_API_KEY ?? "").trim();
   const model = (options.model ?? process.env.GEMINI_AI_MODEL ?? "").trim();
@@ -80,6 +99,10 @@ function getClient(
   if (factory) {
     // Injected factory (tests): never cached.
     return factory(apiKey);
+  }
+  if (clientFactoryOverride) {
+    // Test override set via setGeminiClientFactoryForTests: never cached.
+    return clientFactoryOverride(apiKey);
   }
   if (!cachedClient || cachedClient.apiKey !== apiKey) {
     cachedClient = { apiKey, client: defaultCreateClient(apiKey) };
@@ -217,11 +240,17 @@ function readStatus(err: unknown): number | undefined {
   return undefined;
 }
 
-/** Map any Gemini/client failure to a controlled, client-safe HttpError. */
+/**
+ * Map any Gemini/client failure to a controlled, client-safe HttpError.
+ *
+ * A numeric HTTP status is authoritative and takes priority:
+ * 429 → AI_RATE_LIMITED, 401/403 → AI_AUTH_FAILED, any other status
+ * (including 5xx) → AI_SERVICE_ERROR. Message-based detection is
+ * used ONLY when no reliable status exists. Raw Google error bodies
+ * are never forwarded.
+ */
 export function mapGeminiError(err: unknown): HttpError {
   const status = readStatus(err);
-  const message =
-    err instanceof Error ? err.message.toLowerCase() : String(err ?? "").toLowerCase();
 
   // Diagnostics: error name + status only — never keys, headers or bodies.
   console.error(
@@ -230,9 +259,26 @@ export function mapGeminiError(err: unknown): HttpError {
     status ? `(status ${status})` : "",
   );
 
+  if (status !== undefined) {
+    if (status === 429) {
+      return new HttpError(
+        429,
+        "AI_RATE_LIMITED",
+        "The assistant is receiving too many requests right now. Please try again in a moment.",
+      );
+    }
+    if (status === 401 || status === 403) {
+      return new HttpError(502, "AI_AUTH_FAILED", AI_UNAVAILABLE_MESSAGE);
+    }
+    // 408/400/5xx and any other reported status: temporary service
+    // failure from the client's point of view.
+    return new HttpError(502, "AI_SERVICE_ERROR", AI_UNAVAILABLE_MESSAGE);
+  }
+
+  // No reliable status — fall back to message heuristics.
+  const message =
+    err instanceof Error ? err.message.toLowerCase() : String(err ?? "").toLowerCase();
   if (
-    status === 401 ||
-    status === 403 ||
     message.includes("api key") ||
     message.includes("unauthenticated") ||
     message.includes("permission")
@@ -240,7 +286,6 @@ export function mapGeminiError(err: unknown): HttpError {
     return new HttpError(502, "AI_AUTH_FAILED", AI_UNAVAILABLE_MESSAGE);
   }
   if (
-    status === 429 ||
     message.includes("429") ||
     message.includes("resource_exhausted") ||
     message.includes("quota")
@@ -251,14 +296,13 @@ export function mapGeminiError(err: unknown): HttpError {
       "The assistant is receiving too many requests right now. Please try again in a moment.",
     );
   }
-  // 408/5xx, network failures and everything unexpected: temporary
-  // service failure from the client's point of view. Raw Google
-  // error bodies are never forwarded.
+  // Network failures and everything unexpected: temporary service
+  // failure from the client's point of view.
   return new HttpError(502, "AI_SERVICE_ERROR", AI_UNAVAILABLE_MESSAGE);
 }
 
 // ---------------------------------------------------------------------------
-// Main entry point (not yet wired to the controller — Step 3)
+// Main entry point (wired to the controller in Step 3)
 // ---------------------------------------------------------------------------
 
 /**

@@ -9,7 +9,7 @@
     "start": "node dist/server.js",
     "typecheck": "tsc --noEmit",
     "seed:crops": "tsx src/scripts/seed-crops.ts",
-    "test": "tsx --test tests/payment-ipn-signature.test.ts tests/payment-ipn-status.test.ts tests/payment-callbacks-regression.test.ts tests/payment-race-conditions.test.ts"
+    "test": "tsx --test tests/payment-ipn-signature.test.ts tests/payment-ipn-status.test.ts tests/payment-callbacks-regression.test.ts tests/payment-race-conditions.test.ts tests/ai-chat.test.ts"
   },
   "keywords": [],
   "type": "module",
