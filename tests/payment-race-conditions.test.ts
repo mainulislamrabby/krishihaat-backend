@@ -58,22 +58,54 @@ function assertFailedWith(order: any, status: string, kg = 100) {
   });
 }
 
-test("1. browser C3 before signed FAILED IPN: one FAILED record, order failed", async () => {
+test("1. browser C3 before signed FAILED IPN: browser writes FAILED, IPN duplicate", async () => {
   const { order } = await setup();
   const b = await browserC3(order);
   assert.equal(b.status, 200);
+  assert.match(String(b.body.message), /FAILED Payment recorded/);
   let state = await observeState(order.tranId);
   assert.equal(state.order.status, "failed");
-  assert.equal(state.payments.length, 0);
-  await signed(order, { status: "FAILED" });
+  assert.equal(state.payments.length, 1);
+  assert.equal(state.payments[0].status, "FAILED");
+  const res = await signed(order, { status: "FAILED" });
+  assert.equal(res.status, 200);
+  assert.match(String(res.body.message), /Already processed/);
   await assertFailedWith(order, "FAILED");
 });
 
-test("2. browser C3 before signed CANCELLED IPN: one CANCELLED record", async () => {
+test("2. browser C3 (unsigned /fail) before signed CANCELLED IPN: FAILED stands (first-wins)", async () => {
   const { order } = await setup();
   await browserC3(order);
-  await signed(order, { status: "CANCELLED" });
+  const res = await signed(order, { status: "CANCELLED" });
+  assert.equal(res.status, 200);
+  assert.match(String(res.body.message), /conflicting/);
+  await assertFailedWith(order, "FAILED");
+});
+
+test("2b. signed-CANCELLED browser /cancel before signed CANCELLED IPN: one CANCELLED", async () => {
+  const { order } = await setup();
+  setQueryResponder(() => queryFailed(order));
+  const browser = await postCallback(
+    "/callback/cancel",
+    signIpn(ipnFields(order, { status: "CANCELLED" })),
+  );
+  assert.equal(browser.status, 200);
+  assert.match(String(browser.body.message), /CANCELLED Payment recorded/);
+  const res = await signed(order, { status: "CANCELLED" });
+  assert.equal(res.status, 200);
   await assertFailedWith(order, "CANCELLED");
+});
+
+test("2c. concurrent browser C3 callbacks x3: exactly one FAILED record", async () => {
+  const { order } = await setup();
+  setQueryResponder(() => queryFailed(order));
+  const results = await Promise.all([
+    postCallback("/callback/fail", { tran_id: order.tranId }),
+    postCallback("/callback/fail", { tran_id: order.tranId }),
+    postCallback("/callback/cancel", { tran_id: order.tranId }),
+  ]);
+  for (const r of results) assert.equal(r.status, 200);
+  await assertFailedWith(order, "FAILED");
 });
 
 test("3. signed CANCELLED before browser C3: record immutable, zero browser writes", async () => {
@@ -204,17 +236,38 @@ test("9a2. delayed signed VALID after CANCELLED record: conflict, zero writes", 
   assert.equal(Number(state.batch.availableKg), 100);
 });
 
-test("9b. delayed signed VALID after browser C3 (no record): no VALID record created", async () => {
+test("9b. delayed signed VALID after browser C3 (FAILED record exists): conflict, zero writes", async () => {
   const { order } = await setup();
   setValidateResponder(() => validateSuccess(order));
   await browserC3(order);
   let state = await observeState(order.tranId);
   assert.equal(state.order.status, "failed");
-  assert.equal(state.payments.length, 0);
+  assert.equal(state.payments.length, 1);
+  assert.equal(state.payments[0].status, "FAILED");
   const res = await signed(order, { status: "VALID" });
   assert.equal(res.status, 200);
   assert.match(String(res.body.message), /conflicting VALID/);
   state = await observeState(order.tranId);
+  assert.equal(state.order.status, "failed");
+  assert.equal(state.order.paymentStatus, "unpaid");
+  assert.equal(state.payments.length, 1);
+  assert.equal(state.payments[0].status, "FAILED");
+  assert.equal(Number(state.batch.availableKg), 100);
+});
+
+test("9c. delayed signed VALID after legacy failed order WITHOUT record: never reopened, no VALID record", async () => {
+  const batch = await seedBatch({ availableKg: 100 });
+  const order = await seedOrder(batch, {
+    quantityKg: 2,
+    pricePerKg: 100,
+    status: "failed",
+    paymentStatus: "unpaid",
+  });
+  setValidateResponder(() => validateSuccess(order));
+  const res = await signed(order, { status: "VALID" });
+  assert.equal(res.status, 200);
+  assert.match(String(res.body.message), /conflicting VALID/);
+  const state = await observeState(order.tranId);
   assert.equal(state.order.status, "failed");
   assert.equal(state.order.paymentStatus, "unpaid");
   assert.equal(state.payments.length, 0);

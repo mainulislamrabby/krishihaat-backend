@@ -186,7 +186,7 @@ test("signed VALID passes Validation API: confirmed + deducted exactly once", as
   assert.equal(Number(state.batch.availableKg), 98);
 });
 
-test("heal: browser C3 first (failed, no record), signed FAILED fills the record", async () => {
+test("browser C3 first writes FAILED; signed FAILED IPN after is an idempotent duplicate", async () => {
   const { order } = await setup();
   setQueryResponder(() => queryFailed(order));
   const browser = await postCallback("/callback/fail", {
@@ -200,30 +200,37 @@ test("heal: browser C3 first (failed, no record), signed FAILED fills the record
   assert.equal(browser.status, 200);
   let state = await observeState(order.tranId);
   assert.equal(state.order.status, "failed");
-  assert.equal(state.payments.length, 0);
+  assert.equal(state.payments.length, 1);
+  assert.equal(state.payments[0].status, "FAILED");
+  const browserRecordId = String(state.payments[0]._id);
 
   const res = await postSignedIpn(order, { status: "FAILED" });
   assert.equal(res.status, 200);
+  assert.match(String(res.body.message), /Already processed/);
   state = await observeState(order.tranId);
   assert.equal(state.order.status, "failed");
   assert.equal(state.payments.length, 1);
   assert.equal(state.payments[0].status, "FAILED");
+  assert.equal(String(state.payments[0]._id), browserRecordId);
   assert.equal(Number(state.batch.availableKg), 100);
 });
 
-test("heal: browser C3 first, signed CANCELLED fills a CANCELLED record", async () => {
+test("browser C3 FAILED first; signed CANCELLED IPN after conflicts and cannot relabel", async () => {
   const { order } = await setup();
   setQueryResponder(() => queryFailed(order));
   await postCallback("/callback/fail", { tran_id: order.tranId });
   let state = await observeState(order.tranId);
   assert.equal(state.order.status, "failed");
-  assert.equal(state.payments.length, 0);
+  assert.equal(state.payments.length, 1);
+  assert.equal(state.payments[0].status, "FAILED");
 
-  await postSignedIpn(order, { status: "CANCELLED" });
+  const res = await postSignedIpn(order, { status: "CANCELLED" });
+  assert.equal(res.status, 200);
+  assert.match(String(res.body.message), /conflicting/);
   state = await observeState(order.tranId);
   assert.equal(state.order.status, "failed");
   assert.equal(state.payments.length, 1);
-  assert.equal(state.payments[0].status, "CANCELLED");
+  assert.equal(state.payments[0].status, "FAILED");
   assert.equal(Number(state.batch.availableKg), 100);
 });
 

@@ -790,18 +790,20 @@ type FailWriteOutcome =
   | { written: false; reason: FailWriteAbort["reason"] };
 
 /**
- * Persist an authenticated FAILED/CANCELLED result from a SIGNED IPN
- * atomically (the ONLY writer of FAILED/CANCELLED Payment records):
+ * Persist an authenticated FAILED/CANCELLED result atomically.
+ * Shared by the signed-IPN handlers and the browser C3 path (the
+ * ONLY writer of FAILED/CANCELLED Payment records):
  *
  *  1. in-transaction re-check — any existing Payment aborts: records
  *     are immutable and never overwritten or reclassified (R1b);
  *  2. insert-only Payment first ($setOnInsert on the unique
- *     (orderId, tranId) key) with the IPN-authenticated status;
+ *     (orderId, tranId) key) with the authenticated status;
  *  3. conditional order transition {pending, unpaid} -> failed
  *     (single-winner; paid orders can never be downgraded). An
- *     already-failed order without a record (e.g. browser C3 fired
- *     first) takes the heal branch: the record is filled, the order
- *     is left untouched — exactly one record results (R3).
+ *     already-failed order without a record (e.g. a legacy order-only
+ *     failure, or a browser C3 that raced an IPN) takes the heal
+ *     branch: the record is filled, the order is left untouched —
+ *     exactly one record results (R3).
  *
  * Any abort rolls back both documents, so a half-written state
  * (failed order without record caused by THIS write, or record
@@ -908,20 +910,55 @@ async function persistVerifiedStatus(
 }
 
 /**
- * Browser C3 transition (approved v5): a credential-authenticated
- * Order Query API FAILED result may move a pending/unpaid order to
- * failed — and nothing else. Browser callbacks NEVER create a
- * Payment record (the signed IPN is authoritative for FAILED/
- * CANCELLED records) and never touch Batch inventory. One atomic
- * conditional update; returns true only when this call transitioned.
+ * Browser C3 failure classification (Task 14 correction, approved).
+ *
+ * Precondition (enforced by the caller): the credential-authenticated
+ * Order Query API returned C3 — every tran-matching element is
+ * documented-FAILED with matching amount/currency. That authenticates
+ * that the transaction failed, so a FAILED record is always justified.
+ *
+ * A CANCELLED record additionally requires signed evidence: the
+ * callback body must pass the official signature verification AND its
+ * signed fields must match this order (status CANCELLED, tran_id,
+ * amount, currency BDT, configured store_id). Anything else —
+ * unsigned or forged bodies, endpoint name alone — yields FAILED with
+ * subtypeSource "query-only-unconfirmed": SSLCommerz documents no
+ * CANCELLED status on the Query API, so cancellation is never
+ * fabricated from the endpoint or an unverified body.
  */
-async function transitionOrderToFailed(orderId: string): Promise<boolean> {
-  const updated = await Order.findOneAndUpdate(
-    { _id: orderId, status: "pending", paymentStatus: "unpaid" },
-    { $set: { status: "failed" } },
-    { returnDocument: "after" },
-  );
-  return updated != null;
+function classifyBrowserFailure(
+  req: any,
+  order: { tranId: string; totalAmount: number },
+): {
+  recordStatus: "FAILED" | "CANCELLED";
+  subtypeSource: "signed-body" | "query-only-unconfirmed";
+} {
+  try {
+    const config = loadSslCommerzConfig();
+    const body = req?.body;
+    const sig = verifyIpnSignature(body, {
+      storePassword: config.storePassword,
+      storeId: config.storeId,
+    });
+    if (sig.ok) {
+      const b = body as Record<string, unknown>;
+      const matches =
+        b.tran_id === order.tranId &&
+        Number(b.amount) === order.totalAmount &&
+        b.currency === "BDT" &&
+        b.store_id === config.storeId;
+      if (matches && b.status === "CANCELLED") {
+        return { recordStatus: "CANCELLED", subtypeSource: "signed-body" };
+      }
+      if (matches && b.status === "FAILED") {
+        return { recordStatus: "FAILED", subtypeSource: "signed-body" };
+      }
+    }
+  } catch {
+    // Configuration/signature problems fail closed to the
+    // Query-authenticated FAILED classification below.
+  }
+  return { recordStatus: "FAILED", subtypeSource: "query-only-unconfirmed" };
 }
 
 /** True when the order can never be failed again (paid lifecycle). */
@@ -935,14 +972,15 @@ function isPaidOrder(order: { status: string; paymentStatus: string }): boolean 
 }
 
 // ---------------------------------------------------------------------------
-// Shared fail/cancel callback handler (approved v4 matrix + v5).
+// Shared fail/cancel callback handler (approved v4 matrix + correction).
 //
 // The fail and cancel endpoints are pure VERIFICATION TRIGGERS: the
 // endpoint name never determines the classification, and unauthenticated
 // callback fields are never read for decisions. Every outcome below is
-// derived from the credential-authenticated Order Query API. The only
-// write a browser callback may ever perform is the C3 guarded order
-// transition to `failed` — it never creates a Payment record (v5 D1).
+// derived from the credential-authenticated Order Query API. A C3
+// result writes through the shared persistVerifiedStatus transaction
+// (FAILED, or CANCELLED only with valid signed-body evidence — see
+// classifyBrowserFailure); every other outcome writes nothing.
 // ---------------------------------------------------------------------------
 
 async function handleVerificationCallback(
@@ -1062,23 +1100,11 @@ async function handleVerificationCallback(
         tranId,
       });
     }
-    if (order.status === "failed") {
-      // Already failed (browser C3 or signed IPN). Never reopened;
-      // the record (if any IPN is still to come) is IPN-authored.
-      auditCallback({
-        endpoint,
-        tranId,
-        orderId: String(order._id),
-        case: "ALREADY_FAILED",
-        action: "none",
-      });
-      return sendCallbackResponse(req, res, {
-        httpStatus: 200,
-        json: { received: true, message: "Already processed." },
-        redirect: endpoint,
-        tranId,
-      });
-    }
+    // Failed order WITHOUT a payment record (e.g. legacy order-only
+    // failures from before the Task 14 correction): do NOT short-circuit.
+    // Fall through to Query verification so a C3 result can heal-fill
+    // the missing record via persistVerifiedStatus. The order itself
+    // is never reopened — C1/C2/C4/C5/C6 outcomes still write nothing.
 
     // 3. Authoritative server-side verification (cases C1–C6).
     const outcome = await queryGatewayTransaction(tranId);
@@ -1131,32 +1157,51 @@ async function handleVerificationCallback(
     const verdict = classifyQueryElements(outcome.elements, order);
 
     if (verdict.verificationCase === "C3_FAILED") {
-      // Browser C3 (v5): authenticated failure may fail the ORDER only.
-      // Browser callbacks NEVER create a Payment record — the signed
-      // IPN is the sole author of FAILED/CANCELLED records, so the
-      // (orderId, tranId) slot stays reserved for its classification.
-      const transitioned = await transitionOrderToFailed(String(order._id));
-      if (transitioned) {
+      // Browser C3 (Task 14 correction): the Query API has
+      // authenticated the failure server-to-server, so this path now
+      // writes through the SHARED transactional persistence — exactly
+      // one FAILED record (or CANCELLED with signed evidence, see
+      // classifyBrowserFailure) atomically with the order transition.
+      // First committed record wins; a later signed IPN with the same
+      // status is an idempotent duplicate, a conflicting one is
+      // acknowledged as a conflict. Inventory is never touched.
+      const classification = classifyBrowserFailure(req, order);
+      const write = await persistVerifiedStatus(
+        order,
+        classification.recordStatus,
+        verdict.cardType,
+      );
+      if (write.written) {
         auditCallback({
           endpoint,
           tranId,
           orderId: String(order._id),
           case: "C3_FAILED",
           detail: verdict.detail,
-          action: "order→failed (no Payment record — signed IPN authoritative)",
+          subtype: classification.subtypeSource,
+          action:
+            "order→failed, record=" +
+            classification.recordStatus +
+            " (browser, Query-authenticated)",
         });
         return sendCallbackResponse(req, res, {
           httpStatus: 200,
           json: {
             received: true,
-            message: "Order marked failed — payment record awaits the signed IPN.",
+            message:
+              classification.recordStatus +
+              " Payment recorded — order marked failed." +
+              (classification.subtypeSource === "query-only-unconfirmed"
+                ? " Cancellation subtype unconfirmed — signed IPN is authoritative if it arrives."
+                : ""),
           },
           redirect: endpoint,
           tranId,
         });
       }
 
-      // Lost the transition race: report COMMITTED state, not intent.
+      // Lost the race / record already exists: report COMMITTED state,
+      // not intent (same re-read pattern as the transition-only path).
       const current: any = await findOrderByTranId(tranId);
       const currentPayment: any = current
         ? await Payment.findOne({ orderId: current._id, tranId: current.tranId }).lean()
@@ -1205,7 +1250,8 @@ async function handleVerificationCallback(
         tranId,
         orderId: String(order._id),
         case: "C3_FAILED",
-        action: "aborted (state changed or already processed)",
+        subtype: classification.subtypeSource,
+        action: "no write (" + write.reason + ")",
       });
       return sendCallbackResponse(req, res, {
         httpStatus: 200,
@@ -1632,28 +1678,30 @@ const callbackHandlers = {
     }
   },
 
-  /** FAIL callback (Task 14, Step 6 + v5).
+  /** FAIL callback (Task 14, Step 6 + correction).
    *  A pure verification trigger: the endpoint name never classifies the
    *  transaction. The credential-authenticated Order Query API result is
    *  the only source of truth — only an authenticated FAILED result with
-   *  matching amount/currency writes, and browser writes are limited to
-   *  the guarded order transition pending/unpaid -> failed (NO Payment
-   *  record is ever created here; the signed IPN authors FAILED/
-   *  CANCELLED records). VALID/VALIDATED, PENDING, no-record, mismatch
-   *  and unavailable outcomes perform ZERO writes. Browser clients get
-   *  an HTTP 303 redirect to /payment/fail; JSON callers keep JSON.
+   *  matching amount/currency writes: one FAILED Payment record (or
+   *  CANCELLED with valid signed-body evidence) atomically with the
+   *  order transition pending/unpaid -> failed, via the shared
+   *  persistVerifiedStatus transaction. VALID/VALIDATED, PENDING,
+   *  no-record, mismatch and unavailable outcomes perform ZERO writes.
+   *  Browser clients get an HTTP 303 redirect to /payment/fail; JSON
+   *  callers keep JSON.
    */
   fail: async (req: any, res: any) => {
     await handleVerificationCallback("fail", req, res);
   },
 
-  /** CANCEL callback (Task 14, Step 6 + v5).
+  /** CANCEL callback (Task 14, Step 6 + correction).
    *  Identical verification trigger to /fail: an authenticated FAILED
-   *  Query result fails the ORDER only; a CANCELLED Payment record is
-   *  NEVER fabricated from this endpoint (only a signed CANCELLED IPN
-   *  authors one); every other outcome performs ZERO writes. Browser
-   *  clients get an HTTP 303 redirect to /payment/cancel; JSON callers
-   *  keep JSON.
+   *  Query result writes one Payment record atomically with the order
+   *  failure — CANCELLED only with valid signed-body evidence matching
+   *  this order (never fabricated from the endpoint alone); otherwise
+   *  FAILED with the subtype recorded as unconfirmed. Every other
+   *  outcome performs ZERO writes. Browser clients get an HTTP 303
+   *  redirect to /payment/cancel; JSON callers keep JSON.
    */
   cancel: async (req: any, res: any) => {
     await handleVerificationCallback("cancel", req, res);

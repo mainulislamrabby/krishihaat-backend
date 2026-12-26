@@ -56,27 +56,118 @@ function queryElement(order: any, status: string, overrides: any = {}) {
   };
 }
 
-test("C3: authenticated FAILED query fails order, creates NO payment record", async () => {
+test("C3: authenticated FAILED query creates exactly one FAILED record + failed order", async () => {
   const { order } = await setup();
   setQueryResponder(() => queryFailed(order));
   const res = await postCallback("/callback/fail", { tran_id: order.tranId });
   assert.equal(res.status, 200);
-  assert.match(String(res.body.message), /marked failed/);
+  assert.match(String(res.body.message), /FAILED Payment recorded/);
+  assert.match(String(res.body.message), /subtype unconfirmed/);
   const state = await observeState(order.tranId);
   assert.equal(state.order.status, "failed");
   assert.equal(state.order.paymentStatus, "unpaid");
-  assert.equal(state.payments.length, 0);
+  assert.equal(state.payments.length, 1);
+  assert.equal(state.payments[0].status, "FAILED");
   assert.equal(Number(state.batch.availableKg), 100);
 });
 
-test("/cancel with C3 query: order failed, but NO CANCELLED (or any) record fabricated", async () => {
+test("/cancel with C3 query and UNSIGNED body: FAILED record, NEVER fabricated CANCELLED", async () => {
   const { order } = await setup();
   setQueryResponder(() => queryFailed(order));
   const res = await postCallback("/callback/cancel", { tran_id: order.tranId });
   assert.equal(res.status, 200);
+  assert.match(String(res.body.message), /FAILED Payment recorded/);
   const state = await observeState(order.tranId);
   assert.equal(state.order.status, "failed");
-  assert.equal(state.payments.length, 0);
+  assert.equal(state.payments.length, 1);
+  assert.equal(state.payments[0].status, "FAILED");
+  assert.equal(Number(state.batch.availableKg), 100);
+});
+
+test("/cancel with SIGNED CANCELLED body + C3: exactly one CANCELLED record", async () => {
+  const { order } = await setup();
+  setQueryResponder(() => queryFailed(order));
+  const signedBody = signIpn(ipnFields(order, { status: "CANCELLED" }));
+  const res = await postCallback("/callback/cancel", signedBody);
+  assert.equal(res.status, 200);
+  assert.match(String(res.body.message), /CANCELLED Payment recorded/);
+  const state = await observeState(order.tranId);
+  assert.equal(state.order.status, "failed");
+  assert.equal(state.payments.length, 1);
+  assert.equal(state.payments[0].status, "CANCELLED");
+  assert.equal(Number(state.batch.availableKg), 100);
+});
+
+test("/cancel with FORGED CANCELLED body (tampered) + C3: FAILED, never CANCELLED", async () => {
+  const { order } = await setup();
+  setQueryResponder(() => queryFailed(order));
+  const forged: any = signIpn(ipnFields(order, { status: "CANCELLED" }));
+  forged.amount = String(Number(order.totalAmount) + 1); // breaks signature
+  const res = await postCallback("/callback/cancel", forged);
+  assert.equal(res.status, 200);
+  assert.match(String(res.body.message), /FAILED Payment recorded/);
+  const state = await observeState(order.tranId);
+  assert.equal(state.payments.length, 1);
+  assert.equal(state.payments[0].status, "FAILED");
+  assert.equal(Number(state.batch.availableKg), 100);
+});
+
+test("/cancel with signed body for ANOTHER order + C3: FAILED, never CANCELLED", async () => {
+  const { order } = await setup();
+  setQueryResponder(() => queryFailed(order));
+  const other = { tranId: "OTHERORDER", totalAmount: order.totalAmount };
+  const signedBody: any = signIpn(ipnFields(other as any, { status: "CANCELLED" }));
+  signedBody.tran_id = order.tranId; // retargeted after signing -> signature invalid
+  const res = await postCallback("/callback/cancel", signedBody);
+  assert.equal(res.status, 200);
+  const state = await observeState(order.tranId);
+  assert.equal(state.payments.length, 1);
+  assert.equal(state.payments[0].status, "FAILED");
+  assert.equal(Number(state.batch.availableKg), 100);
+});
+
+test("duplicate browser C3 callbacks (sequential): exactly one FAILED record", async () => {
+  const { order } = await setup();
+  setQueryResponder(() => queryFailed(order));
+  for (let i = 0; i < 3; i++) {
+    const res = await postCallback("/callback/fail", { tran_id: order.tranId });
+    assert.equal(res.status, 200);
+  }
+  const state = await observeState(order.tranId);
+  assert.equal(state.order.status, "failed");
+  assert.equal(state.payments.length, 1);
+  assert.equal(state.payments[0].status, "FAILED");
+  assert.equal(Number(state.batch.availableKg), 100);
+});
+
+test("browser-written FAILED record appears in buyer payment history query", async () => {
+  const { order } = await setup();
+  setQueryResponder(() => queryFailed(order));
+  await postCallback("/callback/fail", { tran_id: order.tranId });
+  // Same filter the history controller uses (payment.controller.ts: buyerEmail).
+  const { Payment } = getModels();
+  const history = await Payment.find({ buyerEmail: order.buyerEmail }).lean();
+  assert.equal(history.length, 1);
+  assert.equal(history[0].tranId, order.tranId);
+  assert.equal(history[0].status, "FAILED");
+});
+
+test("heal: legacy failed order WITHOUT record gets its FAILED record via browser C3", async () => {
+  const batch = await seedBatch({ availableKg: 100 });
+  const order = await seedOrder(batch, {
+    quantityKg: 2,
+    pricePerKg: 100,
+    status: "failed",
+    paymentStatus: "unpaid",
+  });
+  setQueryResponder(() => queryFailed(order));
+  const res = await postCallback("/callback/fail", { tran_id: order.tranId });
+  assert.equal(res.status, 200);
+  assert.match(String(res.body.message), /FAILED Payment recorded/);
+  const state = await observeState(order.tranId);
+  assert.equal(state.order.status, "failed");
+  assert.equal(state.payments.length, 1);
+  assert.equal(state.payments[0].status, "FAILED");
   assert.equal(Number(state.batch.availableKg), 100);
 });
 
