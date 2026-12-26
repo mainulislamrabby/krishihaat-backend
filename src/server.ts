@@ -13,6 +13,7 @@ import orderRoutes from "./modules/order/order.route.js";
 import paymentRoutes from "./modules/payment/payment.route.js";
 import operatorRoutes from "./modules/operator/operator.route.js";
 import adminRoutes from "./modules/admin/admin.route.js";
+import aiRoutes from "./modules/ai/ai.route.js";
 import { connectMongoose } from "./db.js";
 import { normalizeError } from "./errors.js";
 
@@ -62,6 +63,10 @@ app.use("/api/operator", operatorRoutes);
 
 // Admin dashboard endpoints (Task 19) - verified by JWT + admin role.
 app.use("/api/admin", adminRoutes);
+
+// AI assistant (Task 15) - authenticated users of any role
+// (see src/modules/ai/; verifyToken only, no conversation storage).
+app.use("/api/ai", aiRoutes);
 
 // JSON 404 for unknown API routes.
 app.use("/api", (req: Request, res: Response) => {
