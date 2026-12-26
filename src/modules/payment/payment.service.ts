@@ -9,24 +9,13 @@ import {
   queryGatewayTransaction,
   type GatewayQueryElement,
 } from "./payment.gateway.js";
-import { loadFrontendBaseUrl } from "./sslcommerz.config.js";
+import { loadFrontendBaseUrl, loadSslCommerzConfig } from "./sslcommerz.config.js";
+import { verifyIpnSignature } from "./payment.signature.js";
 
 /** Find an Order by its server-stored tranId. */
 async function findOrderByTranId(tranId: string): Promise<any | null> {
   return Order.findOne({ tranId }).lean();
 }
-
-/** Server-copied snapshot values written into a Payment on insert. */
-type PaymentInsertData = {
-  valId?: string;
-  amount: number;
-  currency: string;
-  cardType: string;
-  buyerEmail: string;
-  operatorEmail: string;
-  cropName: string;
-  batchId: string;
-};
 
 /**
  * True when `err` is a MongoDB duplicate-key (E11000) error.
@@ -56,117 +45,6 @@ async function findExistingPayment(
   return Payment.findOne({ orderId, tranId }).lean();
 }
 
-type PaymentUpsertResult = { payment: IPayment; created: boolean };
-
-/**
- * Atomic idempotent payment creation on the `payments` collection.
- *
- * Key: (orderId, tranId) — repeated/concurrent callbacks for the same
- * transaction never insert a duplicate record. The sparse unique valId
- * index provides an additional deduplication layer for validated
- * attempts.
- *
- * The update is insert-only (`$setOnInsert`), so a document that already
- * exists is returned untouched: an existing VALID payment — including
- * its status and valId — is never overwritten, and Order documents are
- * never touched by this helper.
- *
- * Handles MongoDB E11000 duplicate-key errors: after a concurrent race,
- * the existing Payment is retrieved by (orderId, tranId) and returned
- * with `created: false`. Unrelated database errors are re-thrown.
- *
- * Returns { payment, created } where `created` is true only when this
- * call actually inserted a new document.
- */
-export async function createPaymentIdempotent(
-  orderId: string,
-  tranId: string,
-  status: string,
-  data: PaymentInsertData
-): Promise<PaymentUpsertResult> {
-  const filter = { orderId, tranId };
-  const update = {
-    $setOnInsert: {
-      orderId,
-      tranId,
-      // valId exists only for gateway-validated attempts. The sparse
-      // unique index must never see empty/null placeholders for
-      // FAILED/CANCELLED records, so the key is omitted entirely when
-      // no valId is supplied (undefined would otherwise reach the
-      // driver and be serialized as null).
-      ...(data.valId ? { valId: data.valId } : {}),
-      amount: data.amount,
-      currency: data.currency,
-      status,
-      cardType: data.cardType,
-      buyerEmail: data.buyerEmail,
-      operatorEmail: data.operatorEmail,
-      cropName: data.cropName,
-      batchId: data.batchId,
-      createdAt: new Date(),
-    },
-  };
-
-  /**
-   * One upsert attempt against the Payment model.
-   * `includeResultMetadata` exposes the driver's `lastErrorObject`:
-   * `updatedExisting === false` means a brand-new document was inserted.
-   */
-  const upsertOnce = async (): Promise<PaymentUpsertResult> => {
-    const result = await Payment.findOneAndUpdate(filter, update, {
-      upsert: true,
-      returnDocument: "after",
-      setDefaultsOnInsert: true,
-      includeResultMetadata: true,
-    });
-    const payment = result.value;
-    if (payment) {
-      const created: boolean = result.lastErrorObject?.updatedExisting === false;
-      return { payment, created };
-    }
-    // Defensive: an upsert always yields a document. If the driver
-    // reported none, return the record that must exist instead of null.
-    const existing = await findExistingPayment(orderId, tranId);
-    if (existing) return { payment: existing, created: false };
-    throw new HttpError(
-      500,
-      "INTERNAL_ERROR",
-      "Payment record could not be created."
-    );
-  };
-
-  try {
-    return await upsertOnce();
-  } catch (err) {
-    // Only E11000 is recoverable here; every other database error
-    // (network, cast, validation, ...) is re-thrown untouched.
-    if (!isDuplicateKey(err)) throw err;
-
-    // Duplicate-key race: a concurrent callback inserted (orderId,
-    // tranId) first. Return that existing Payment, unchanged.
-    const existing = await findExistingPayment(orderId, tranId);
-    if (existing) return { payment: existing, created: false };
-
-    // The E11000 did not come from the (orderId, tranId) index (e.g.
-    // the sparse unique valId index): retry the upsert exactly once.
-    try {
-      return await upsertOnce();
-    } catch (retryErr) {
-      if (!isDuplicateKey(retryErr)) throw retryErr;
-      const afterRetry = await findExistingPayment(orderId, tranId);
-      if (afterRetry) return { payment: afterRetry, created: false };
-      // Second duplicate-key race with no matching Payment to return:
-      // surface it as a client-safe 409 instead of letting a raw driver
-      // error escape, and never swallow it silently.
-      throw new HttpError(
-        409,
-        "DUPLICATE_VALUE",
-        "A payment with these unique values already exists."
-      );
-    }
-  }
-}
-
 /**
  * Outcome of finalizing a VALID payment against its Order + Batch.
  *
@@ -186,14 +64,48 @@ export type PaymentFinalization = {
 };
 
 /**
- * Thrown INSIDE the finalization transaction when the order changed under
- * us, so `withTransaction` aborts and the inventory `$inc` is rolled back.
- * It deliberately carries no `TransientTransactionError` label, therefore
- * the driver never retries it.
+ * How a validated-payment commit concluded. The first three are normal
+ * idempotent outcomes; the `conflict_*` values mean an authenticated
+ * VALID signal arrived after an authoritative failure/cancellation and
+ * was acknowledged with zero writes (audited, never silent).
  */
+export type ValidCommitClassification =
+  | "committed"
+  | "healed_claim"
+  | "already_paid"
+  | "refund_pending_existing"
+  | "conflict_record"
+  | "conflict_failed_no_record"
+  | "other_state";
+
+export type ValidCommitOutcome = PaymentFinalization & {
+  classification: ValidCommitClassification;
+  paymentId?: string;
+};
+
+/** Internal classifications that never reach callers. */
+type CommitPreClassification = ValidCommitClassification | "claimable" | "heal_needed";
+
+/**
+ * Thrown INSIDE the finalization transaction to abort it with a
+ * deterministic classification. Carries no `TransientTransactionError`
+ * label, so the driver never retries it; the committed state is
+ * re-read afterwards. Every abort rolls back ALL writes of the
+ * attempt (Payment insert, Batch deduction, Order transition).
+ */
+class ValidCommitAbort extends Error {
+  readonly classification: ValidCommitClassification;
+  constructor(classification: ValidCommitClassification) {
+    super(`Validated-payment commit aborted: ${classification}`);
+    this.name = "ValidCommitAbort";
+    this.classification = classification;
+  }
+}
+
+/** Thrown when the order claim loses a race inside the transaction. */
 class FinalizationRaceError extends Error {
   constructor() {
-    super("Order state changed concurrently; inventory deduction rolled back.");
+    super("Order state changed concurrently; commit rolled back.");
     this.name = "FinalizationRaceError";
   }
 }
@@ -228,153 +140,281 @@ function outcomeForOrder(order: {
 }
 
 /**
- * Ensure the Payment record of this transaction has status `VALID`.
+ * Classify the COMMITTED (order, payment) pair for a transaction,
+ * read fresh outside any transaction. This is the single source of
+ * truth used before a commit attempt and after any abort — responses
+ * always describe committed reality, never the caller's intent.
  *
- * An already-VALID record is returned untouched (a VALID payment is NEVER
- * changed to FAILED/CANCELLED, and repeated callbacks never rewrite it).
- * Only a non-VALID record — possible from an earlier attempt — is upgraded
- * once, after full gateway validation.
+ * `claimable` (no record, pending/unpaid) and `heal_needed` (VALID
+ * record, pending/unpaid — a legacy state no current code produces)
+ * are internal: the commit loop turns them into a transaction.
  */
-async function ensureValidPayment(payment: IPayment): Promise<IPayment> {
-  if (payment.status === "VALID") return payment;
-  const upgraded = await Payment.findOneAndUpdate(
-    { _id: payment._id, status: { $ne: "VALID" } },
-    { $set: { status: "VALID" } },
-    { returnDocument: "after" },
-  );
-  return upgraded ?? payment;
-}
-
-/**
- * Finalize a fully validated payment (Task 14, Step 5).
- *
- * Verifies the payment↔order relationship, then — for a still pending and
- * unpaid order — performs the conditional inventory deduction and the order
- * transition in ONE MongoDB transaction:
- *
- *   1. Batch.findOneAndUpdate(
- *        { _id, status: "open", availableKg: { $gte: quantityKg } },
- *        { $inc: { availableKg: -quantityKg } },
- *        { returnDocument: "after", session })
- *      — atomic; can never drive availableKg below zero and never runs
- *        outside a validated payment.
- *   2. Order.findOneAndUpdate(
- *        { _id, status: "pending", paymentStatus: "unpaid" },
- *        { $set: { status|paymentStatus } },
- *        { returnDocument: "after", session })
- *      — single-winner conditional claim. If it matches nothing, the
- *        transaction is aborted so the deduction in (1) is rolled back:
- *        inventory can never be deducted without the order update.
- *
- * Repeated/concurrent callbacks are idempotent: the first one wins the
- * order claim, every other one either sees a paid order (no-op) or loses
- * the claim and rolls back.
- */
-export async function finalizeValidatedPayment(
+async function classifyCommittedValid(
   orderId: string,
-  payment: IPayment,
-): Promise<PaymentFinalization> {
-  // 1. Load the associated Order fresh — never trust the callback's copy.
-  const order = await Order.findById(orderId).lean();
+): Promise<
+  Omit<ValidCommitOutcome, "classification"> & {
+    classification: CommitPreClassification;
+  }
+> {
+  const order: any = await Order.findById(orderId).lean();
   if (!order) {
     throw new HttpError(404, "ORDER_NOT_FOUND", "Order not found.");
   }
+  const payment: any = await findExistingPayment(
+    String(order._id),
+    order.tranId,
+  );
+  const base = outcomeForOrder(order);
+  const paymentId = payment ? String(payment._id) : undefined;
 
-  // 2. Verify the order ↔ payment relationship before touching anything.
-  const mismatch =
-    String(payment.orderId) !== String(order._id) ||
-    payment.tranId !== order.tranId ||
-    payment.amount !== order.totalAmount ||
-    (payment.batchId != null && String(payment.batchId) !== String(order.batchId));
-  if (mismatch) {
-    throw new HttpError(
-      409,
-      "PAYMENT_ORDER_MISMATCH",
-      "Payment record does not match the order.",
-    );
+  if (payment) {
+    // A VALID record that does not belong to this order is a hard
+    // mismatch (preserved Step 5 guard) — never touch anything.
+    if (
+      payment.status === "VALID" &&
+      (String(payment.orderId) !== String(order._id) ||
+        payment.tranId !== order.tranId ||
+        payment.amount !== order.totalAmount ||
+        (payment.batchId != null &&
+          String(payment.batchId) !== String(order.batchId)))
+    ) {
+      throw new HttpError(
+        409,
+        "PAYMENT_ORDER_MISMATCH",
+        "Payment record does not match the order.",
+      );
+    }
+    if (payment.status === "FAILED" || payment.status === "CANCELLED") {
+      // R1b: immutable failure record — a VALID signal changes nothing.
+      return {
+        ...base,
+        state: "unchanged",
+        classification: "conflict_record",
+        paymentId,
+      };
+    }
+    // payment.status === "VALID"
+    if (order.paymentStatus === "paid") {
+      return { ...base, classification: "already_paid", paymentId };
+    }
+    if (order.status === "cancelled" && order.paymentStatus === "refund_pending") {
+      // R1e: legitimate stock-exhaustion state — normal idempotent
+      // refund-pending outcome, explicitly NOT a conflict.
+      return {
+        state: "refund_pending",
+        orderStatus: order.status,
+        paymentStatus: order.paymentStatus,
+        classification: "refund_pending_existing",
+        paymentId,
+      };
+    }
+    if (order.status === "pending" && order.paymentStatus === "unpaid") {
+      return { ...base, classification: "heal_needed", paymentId };
+    }
+    return { ...base, classification: "other_state", paymentId };
   }
 
-  // 3. Already paid (confirmed/dispatched/delivered) → idempotent success.
-  //    Inventory is NEVER touched again for a finalized order.
-  if (order.paymentStatus === "paid") return outcomeForOrder(order);
+  // No payment record.
+  if (order.paymentStatus === "paid") {
+    return { ...base, classification: "already_paid" };
+  }
+  if (order.status === "failed") {
+    // R1c: failed order without a record never receives a VALID record.
+    return {
+      ...base,
+      classification: "conflict_failed_no_record",
+    };
+  }
+  if (order.status === "pending" && order.paymentStatus === "unpaid") {
+    return { ...base, classification: "claimable" };
+  }
+  return { ...base, classification: "other_state" };
+}
 
-  // 4. Only a pending + unpaid order may be finalized. Cancelled, failed,
-  //    dispatched, delivered and refund-pending orders are never reopened
-  //    and never deduct inventory.
-  if (order.status !== "pending" || order.paymentStatus !== "unpaid") {
-    return outcomeForOrder(order);
+/**
+ * Atomically commit a fully validated payment (Task 14 Step 5 + v5).
+ *
+ * ONE MongoDB transaction, Payment -> Batch -> Order lock order:
+ *   1. insert-only VALID Payment on the unique (orderId, tranId) key
+ *      (skipped on the legacy heal path, where a VALID record already
+ *      exists but the order was never claimed);
+ *   2. conditional Batch deduction guarded by status "open" AND
+ *      availableKg >= quantityKg — can never go negative;
+ *   3. conditional Order claim {pending, unpaid} -> confirmed/paid,
+ *      or -> cancelled/refund_pending when stock is exhausted
+ *      (VALID Payment kept, Batch untouched).
+ * Any abort rolls back ALL three writes: no partial state is possible.
+ *
+ * Terminal states are classified from a fresh committed-state read
+ * BEFORE opening a transaction (R1a already-paid, R1b immutable
+ * FAILED/CANCELLED record, R1c failed order without a record, R1e
+ * VALID + cancelled/refund_pending), and the same classification is
+ * re-derived after any abort or duplicate-key error. Transient
+ * transaction errors are retried by withTransaction itself.
+ *
+ * Both /callback/success and the signed VALID IPN branch commit
+ * through this one path, after verifyGatewayForOrder passes.
+ */
+export async function commitValidatedPayment(
+  orderSnap: { _id: any },
+  data: { valId: string; cardType: string },
+  depth = 0,
+): Promise<ValidCommitOutcome> {
+  const orderId = String(orderSnap._id);
+
+  // 1. Classify committed state first — terminal states write nothing.
+  const pre = await classifyCommittedValid(orderId);
+  if (pre.classification !== "claimable" && pre.classification !== "heal_needed") {
+    return pre as unknown as ValidCommitOutcome;
   }
 
-  // 5. Atomic deduction + order transition — one transaction.
+  // 2. One transaction: Payment -> Batch -> Order.
   const session = await mongoose.startSession();
+  let txnOutcome: ValidCommitOutcome | undefined;
   try {
-    const result = await session.withTransaction(
-      async (): Promise<PaymentFinalization> => {
-        // 5a. Conditional atomic deduction: only while the batch is still
-        //     open AND has enough stock. The `$gte` guard means `$inc`
-        //     can never make availableKg negative. No read-subtract-save.
-        const batch = await Batch.findOneAndUpdate(
-          {
-            _id: order.batchId,
-            status: "open",
-            availableKg: { $gte: order.quantityKg },
-          },
-          { $inc: { availableKg: -order.quantityKg } },
-          { returnDocument: "after", session },
-        );
+    await session.withTransaction(async () => {
+      txnOutcome = undefined;
+      const order: any = await Order.findById(orderId).session(session).lean();
+      if (!order) throw new ValidCommitAbort("other_state");
 
-        if (batch) {
-          // 5b. Claim the order transition. The conditional filter is the
-          //     single-winner guard: a concurrent callback that already
-          //     finalized this order makes it match nothing.
-          const updated = await Order.findOneAndUpdate(
-            { _id: order._id, status: "pending", paymentStatus: "unpaid" },
-            { $set: { status: "confirmed", paymentStatus: "paid" } },
-            { returnDocument: "after", session },
-          );
-          if (!updated) {
-            // Lost the race → abort so the deduction in 5a is rolled back
-            // and can never outlive the order update.
-            throw new FinalizationRaceError();
-          }
-          return {
-            state: "confirmed",
-            orderStatus: updated.status,
-            paymentStatus: updated.paymentStatus,
-          };
+      const existing: any = await Payment.findOne({
+        orderId: order._id,
+        tranId: order.tranId,
+      })
+        .session(session)
+        .lean();
+
+      if (existing) {
+        if (existing.status !== "VALID") {
+          throw new ValidCommitAbort("conflict_record");
         }
+        if (order.paymentStatus === "paid") {
+          throw new ValidCommitAbort("already_paid");
+        }
+        if (order.status === "cancelled" && order.paymentStatus === "refund_pending") {
+          throw new ValidCommitAbort("refund_pending_existing");
+        }
+        if (!(order.status === "pending" && order.paymentStatus === "unpaid")) {
+          throw new ValidCommitAbort("other_state");
+        }
+        // Legacy heal: VALID record exists, order never claimed —
+        // claim only, never re-insert or rewrite the record.
+      } else {
+        if (order.status === "failed") {
+          throw new ValidCommitAbort("conflict_failed_no_record");
+        }
+        if (!(order.status === "pending" && order.paymentStatus === "unpaid")) {
+          throw new ValidCommitAbort(
+            order.paymentStatus === "paid"
+              ? "already_paid"
+              : order.status === "cancelled" && order.paymentStatus === "refund_pending"
+                ? "refund_pending_existing"
+                : "other_state",
+          );
+        }
+      }
 
-        // 5c. Inventory insufficient OR the batch is no longer orderable:
-        //     deduct NOTHING, keep the VALID payment, cancel the order and
-        //     flag the refund as pending.
-        const updated = await Order.findOneAndUpdate(
+      // Payment first (lock order): insert-only on the unique key.
+      let paymentId: string | undefined = existing ? String(existing._id) : undefined;
+      if (!existing) {
+        try {
+          const inserted: any = await Payment.findOneAndUpdate(
+            { orderId: order._id, tranId: order.tranId },
+            {
+              $setOnInsert: {
+                orderId: order._id,
+                tranId: order.tranId,
+                valId: data.valId,
+                amount: order.totalAmount,
+                currency: "BDT",
+                status: "VALID",
+                cardType: data.cardType || "",
+                buyerEmail: order.buyerEmail,
+                operatorEmail: order.operatorEmail,
+                cropName: order.cropName,
+                batchId: order.batchId,
+                createdAt: new Date(),
+              },
+            },
+            { upsert: true, session, returnDocument: "after", setDefaultsOnInsert: true },
+          );
+          paymentId = String(inserted._id);
+        } catch (err) {
+          if (isDuplicateKey(err)) throw new ValidCommitAbort("conflict_record");
+          throw err;
+        }
+      }
+
+      // Conditional atomic deduction (never negative availableKg).
+      const batch: any = await Batch.findOneAndUpdate(
+        { _id: order.batchId, status: "open", availableKg: { $gte: order.quantityKg } },
+        { $inc: { availableKg: -order.quantityKg } },
+        { returnDocument: "after", session },
+      );
+
+      if (batch) {
+        const updated: any = await Order.findOneAndUpdate(
           { _id: order._id, status: "pending", paymentStatus: "unpaid" },
-          { $set: { status: "cancelled", paymentStatus: "refund_pending" } },
+          { $set: { status: "confirmed", paymentStatus: "paid" } },
           { returnDocument: "after", session },
         );
         if (!updated) throw new FinalizationRaceError();
-        return {
-          state: "refund_pending",
+        txnOutcome = {
+          state: "confirmed",
+          classification: existing ? "healed_claim" : "committed",
+          paymentId,
           orderStatus: updated.status,
           paymentStatus: updated.paymentStatus,
         };
-      },
-    );
-    if (result) return result;
+        return;
+      }
+
+      // Stock exhausted / batch no longer orderable: keep the VALID
+      // Payment, cancel the order, flag refund pending — no deduction.
+      const updated: any = await Order.findOneAndUpdate(
+        { _id: order._id, status: "pending", paymentStatus: "unpaid" },
+        { $set: { status: "cancelled", paymentStatus: "refund_pending" } },
+        { returnDocument: "after", session },
+      );
+      if (!updated) throw new FinalizationRaceError();
+      txnOutcome = {
+        state: "refund_pending",
+        classification: existing ? "healed_claim" : "committed",
+        paymentId,
+        orderStatus: updated.status,
+        paymentStatus: updated.paymentStatus,
+      };
+    });
   } catch (err) {
-    // A lost race already rolled back (see 5b) — fall through to the
-    // authoritative re-read below. Everything else propagates untouched.
-    if (!(err instanceof FinalizationRaceError)) throw err;
+    if (
+      err instanceof ValidCommitAbort ||
+      err instanceof FinalizationRaceError ||
+      isDuplicateKey(err)
+    ) {
+      // Committed-state re-read: report reality, never intent. A
+      // still-claimable state means every contender rolled back —
+      // retry the commit a bounded number of times.
+      const post = await classifyCommittedValid(orderId);
+      if (
+        (post.classification === "heal_needed" || post.classification === "claimable") &&
+        depth < 2
+      ) {
+        return commitValidatedPayment(orderSnap, data, depth + 1);
+      }
+      const { classification, ...rest } = post;
+      return {
+        ...rest,
+        classification: classification as ValidCommitClassification,
+      };
+    }
+    throw err;
   } finally {
     await session.endSession();
   }
-
-  // 6. Race/abort recovery: report the order's real current state.
-  const current = await Order.findById(orderId).lean();
-  if (!current) {
-    throw new HttpError(404, "ORDER_NOT_FOUND", "Order not found.");
+  if (!txnOutcome) {
+    throw new HttpError(500, "INTERNAL_ERROR", "Payment finalization did not complete.");
   }
-  return outcomeForOrder(current);
+  return txnOutcome;
 }
 
 /** Validate a transaction via SSLCommerz's Validation API.
@@ -724,20 +764,22 @@ function classifyQueryElements(
 }
 
 // ---------------------------------------------------------------------------
-// C3 write — one MongoDB transaction over the two-document write set.
-// Batch inventory is NEVER in scope: failed/cancelled callbacks cannot
-// deduct stock (approved plan + assignment rule).
+// Authenticated failure persistence (signed IPN) + browser C3 transition.
+//
+// Lock order Payment -> Order (same first lock as the VALID commit).
+// Batch inventory is NEVER in scope here: failed/cancelled callbacks
+// cannot deduct or restore stock.
 // ---------------------------------------------------------------------------
 
 /**
  * Thrown inside the transaction to abort it with a deterministic
- * reason. Carries no `TransientTransactionError` label, so the driver
+ * reason. Carries no 'TransientTransactionError' label, so the driver
  * never retries it. Every abort rolls back BOTH documents (or neither).
  */
 class FailWriteAbort extends Error {
   readonly reason: "record-exists" | "already-paid" | "state-changed";
   constructor(reason: FailWriteAbort["reason"]) {
-    super(`Verified-failure write aborted: ${reason}`);
+    super("Verified-failure write aborted: " + reason);
     this.name = "FailWriteAbort";
     this.reason = reason;
   }
@@ -748,24 +790,26 @@ type FailWriteOutcome =
   | { written: false; reason: FailWriteAbort["reason"] };
 
 /**
- * Persist a C3 (authenticated FAILED) result atomically:
+ * Persist an authenticated FAILED/CANCELLED result from a SIGNED IPN
+ * atomically (the ONLY writer of FAILED/CANCELLED Payment records):
  *
- *  1. in-transaction re-check — an existing Payment (VALID or FAILED)
- *     aborts: existing records are never overwritten or reclassified;
- *  2. conditional order transition `{pending, unpaid}` → `failed`
- *     (single-winner; paid/confirmed orders can never be downgraded);
- *     an already-`failed` order without a record takes the heal branch;
- *  3. insert-only Payment (`$setOnInsert` on the unique
- *     `(orderId, tranId)` key) — repeated callbacks are no-ops.
+ *  1. in-transaction re-check — any existing Payment aborts: records
+ *     are immutable and never overwritten or reclassified (R1b);
+ *  2. insert-only Payment first ($setOnInsert on the unique
+ *     (orderId, tranId) key) with the IPN-authenticated status;
+ *  3. conditional order transition {pending, unpaid} -> failed
+ *     (single-winner; paid orders can never be downgraded). An
+ *     already-failed order without a record (e.g. browser C3 fired
+ *     first) takes the heal branch: the record is filled, the order
+ *     is left untouched — exactly one record results (R3).
  *
- * Any failure aborts the transaction, so a half-written state
- * (failed order without record, or record without failed order) is
- * impossible.
+ * Any abort rolls back both documents, so a half-written state
+ * (failed order without record caused by THIS write, or record
+ * without failed order) is impossible. Duplicate-key errors are
+ * recovered as 'record-exists'; the caller re-reads committed state.
  */
-async function persistVerifiedFailure(
+async function persistVerifiedStatus(
   order: {
-    // `any` keeps Mongoose's FilterQuery overloads happy for the raw
-    // driver values passed through from `findOrderByTranId`.
     _id: any;
     tranId: string;
     totalAmount: number;
@@ -774,14 +818,14 @@ async function persistVerifiedFailure(
     cropName: string;
     batchId: any;
   },
+  recordStatus: "FAILED" | "CANCELLED",
   cardType: string,
 ): Promise<FailWriteOutcome> {
   const session = await mongoose.startSession();
   let outcome: FailWriteOutcome | undefined;
   try {
     await session.withTransaction(async () => {
-      // 1. Never touch an existing record (VALID stays VALID; an
-      //    existing FAILED record means this callback is a repeat).
+      // 1. Never touch an existing record (R1b immutability).
       const existing = await Payment.findOne({
         orderId: order._id,
         tranId: order.tranId,
@@ -794,8 +838,34 @@ async function persistVerifiedFailure(
         );
       }
 
-      // 2. Conditional single-winner transition. `paymentStatus` stays
-      //    "unpaid"; the Batch collection is never touched here.
+      // 2. Insert-only record first (Payment lock); first status wins.
+      try {
+        await Payment.findOneAndUpdate(
+          { orderId: order._id, tranId: order.tranId },
+          {
+            $setOnInsert: {
+              orderId: order._id,
+              tranId: order.tranId,
+              amount: order.totalAmount,
+              currency: "BDT",
+              status: recordStatus,
+              cardType: cardType || "",
+              buyerEmail: order.buyerEmail,
+              operatorEmail: order.operatorEmail,
+              cropName: order.cropName,
+              batchId: order.batchId,
+              createdAt: new Date(),
+            },
+          },
+          { upsert: true, session, setDefaultsOnInsert: true },
+        );
+      } catch (err) {
+        if (isDuplicateKey(err)) throw new FailWriteAbort("record-exists");
+        throw err;
+      }
+
+      // 3. Conditional single-winner order transition. 'paymentStatus'
+      //    stays "unpaid"; the Batch collection is never touched.
       const updated = await Order.findOneAndUpdate(
         { _id: order._id, status: "pending", paymentStatus: "unpaid" },
         { $set: { status: "failed" } },
@@ -806,9 +876,8 @@ async function persistVerifiedFailure(
           .session(session)
           .lean();
         if (current && current.status === "failed") {
-          // Heal branch: an earlier verified run wrote `failed` but
-          // crashed before inserting the record — fall through to the
-          // insert-only step (exactly one record results).
+          // Heal branch (R3): browser C3 already failed the order;
+          // fill the record, leave the order untouched.
         } else if (
           current &&
           (current.paymentStatus === "paid" ||
@@ -822,48 +891,37 @@ async function persistVerifiedFailure(
         }
       }
 
-      // 3. Insert-only record; first status wins forever.
-      try {
-        await Payment.findOneAndUpdate(
-          { orderId: order._id, tranId: order.tranId },
-          {
-            $setOnInsert: {
-              orderId: order._id,
-              tranId: order.tranId,
-              amount: order.totalAmount,
-              currency: "BDT",
-              // A gateway-verified failure is recorded as FAILED no
-              // matter which callback endpoint triggered verification
-              // (approved v4 rule; CANCELLED is never fabricated).
-              status: "FAILED",
-              cardType: cardType || "",
-              buyerEmail: order.buyerEmail,
-              operatorEmail: order.operatorEmail,
-              cropName: order.cropName,
-              batchId: order.batchId,
-              createdAt: new Date(),
-            },
-          },
-          { upsert: true, session, setDefaultsOnInsert: true },
-        );
-      } catch (err) {
-        // Concurrent insert of the same (orderId, tranId) → abort; the
-        // winner already committed the consistent state.
-        if (isDuplicateKey(err)) throw new FailWriteAbort("record-exists");
-        throw err;
-      }
-
       outcome = { written: true };
     });
   } catch (err) {
     if (err instanceof FailWriteAbort) {
       return { written: false, reason: err.reason };
     }
+    if (isDuplicateKey(err)) {
+      return { written: false, reason: "record-exists" };
+    }
     throw err;
   } finally {
     await session.endSession();
   }
   return outcome ?? { written: false, reason: "state-changed" };
+}
+
+/**
+ * Browser C3 transition (approved v5): a credential-authenticated
+ * Order Query API FAILED result may move a pending/unpaid order to
+ * failed — and nothing else. Browser callbacks NEVER create a
+ * Payment record (the signed IPN is authoritative for FAILED/
+ * CANCELLED records) and never touch Batch inventory. One atomic
+ * conditional update; returns true only when this call transitioned.
+ */
+async function transitionOrderToFailed(orderId: string): Promise<boolean> {
+  const updated = await Order.findOneAndUpdate(
+    { _id: orderId, status: "pending", paymentStatus: "unpaid" },
+    { $set: { status: "failed" } },
+    { returnDocument: "after" },
+  );
+  return updated != null;
 }
 
 /** True when the order can never be failed again (paid lifecycle). */
@@ -877,12 +935,14 @@ function isPaidOrder(order: { status: string; paymentStatus: string }): boolean 
 }
 
 // ---------------------------------------------------------------------------
-// Shared fail/cancel callback handler (approved v4 matrix).
+// Shared fail/cancel callback handler (approved v4 matrix + v5).
 //
 // The fail and cancel endpoints are pure VERIFICATION TRIGGERS: the
 // endpoint name never determines the classification, and unauthenticated
 // callback fields are never read for decisions. Every outcome below is
-// derived from the credential-authenticated Order Query API.
+// derived from the credential-authenticated Order Query API. The only
+// write a browser callback may ever perform is the C3 guarded order
+// transition to `failed` — it never creates a Payment record (v5 D1).
 // ---------------------------------------------------------------------------
 
 async function handleVerificationCallback(
@@ -942,6 +1002,28 @@ async function handleVerificationCallback(
       status: "VALID",
     }).lean();
     if (validPayment) {
+      if (order.status === "cancelled" && order.paymentStatus === "refund_pending") {
+        // R1e: legitimate stock-exhaustion state — normal idempotent
+        // refund-pending outcome, explicitly NOT a conflict.
+        auditCallback({
+          endpoint,
+          tranId,
+          orderId: String(order._id),
+          case: "REFUND_PENDING_EXISTS",
+          action: "none",
+        });
+        return sendCallbackResponse(req, res, {
+          httpStatus: 200,
+          json: {
+            received: true,
+            message: "Already processed — refund pending; order left unchanged.",
+            orderStatus: order.status,
+            paymentStatus: order.paymentStatus,
+          },
+          redirect: "success",
+          tranId,
+        });
+      }
       auditCallback({
         endpoint,
         tranId,
@@ -956,6 +1038,44 @@ async function handleVerificationCallback(
           message: "A validated payment already exists — order left unchanged.",
         },
         redirect: "success",
+        tranId,
+      });
+    }
+    const existingRecord = await Payment.findOne({
+      orderId: order._id,
+      tranId: order.tranId,
+    }).lean();
+    if (existingRecord) {
+      // R1b: an authoritative signed-IPN FAILED/CANCELLED record is
+      // immutable — browser callbacks change nothing.
+      auditCallback({
+        endpoint,
+        tranId,
+        orderId: String(order._id),
+        case: "RECORD_EXISTS",
+        action: "none",
+      });
+      return sendCallbackResponse(req, res, {
+        httpStatus: 200,
+        json: { received: true, message: "Already processed." },
+        redirect: endpoint,
+        tranId,
+      });
+    }
+    if (order.status === "failed") {
+      // Already failed (browser C3 or signed IPN). Never reopened;
+      // the record (if any IPN is still to come) is IPN-authored.
+      auditCallback({
+        endpoint,
+        tranId,
+        orderId: String(order._id),
+        case: "ALREADY_FAILED",
+        action: "none",
+      });
+      return sendCallbackResponse(req, res, {
+        httpStatus: 200,
+        json: { received: true, message: "Already processed." },
+        redirect: endpoint,
         tranId,
       });
     }
@@ -1011,30 +1131,37 @@ async function handleVerificationCallback(
     const verdict = classifyQueryElements(outcome.elements, order);
 
     if (verdict.verificationCase === "C3_FAILED") {
-      // The only path that ever writes. Record status is FAILED from
-      // the authenticated gateway result — regardless of endpoint.
-      const write = await persistVerifiedFailure(order, verdict.cardType);
-      if (write.written) {
+      // Browser C3 (v5): authenticated failure may fail the ORDER only.
+      // Browser callbacks NEVER create a Payment record — the signed
+      // IPN is the sole author of FAILED/CANCELLED records, so the
+      // (orderId, tranId) slot stays reserved for its classification.
+      const transitioned = await transitionOrderToFailed(String(order._id));
+      if (transitioned) {
         auditCallback({
           endpoint,
           tranId,
           orderId: String(order._id),
           case: "C3_FAILED",
           detail: verdict.detail,
-          action: "order→failed, record=FAILED",
+          action: "order→failed (no Payment record — signed IPN authoritative)",
         });
         return sendCallbackResponse(req, res, {
           httpStatus: 200,
           json: {
             received: true,
-            message: "FAILED Payment recorded — order marked failed.",
+            message: "Order marked failed — payment record awaits the signed IPN.",
           },
           redirect: endpoint,
           tranId,
         });
       }
 
-      if (write.reason === "already-paid") {
+      // Lost the transition race: report COMMITTED state, not intent.
+      const current: any = await findOrderByTranId(tranId);
+      const currentPayment: any = current
+        ? await Payment.findOne({ orderId: current._id, tranId: current.tranId }).lean()
+        : null;
+      if (current && isPaidOrder(current)) {
         auditCallback({
           endpoint,
           tranId,
@@ -1049,28 +1176,44 @@ async function handleVerificationCallback(
           tranId,
         });
       }
-
-      // "record-exists" (idempotent repeat) or "state-changed": no
-      // writes happened. Report the ACTUAL order state, not the URL's.
-      const current: any = await findOrderByTranId(tranId);
-      const paidNow = current ? isPaidOrder(current) : false;
+      if (
+        currentPayment?.status === "VALID" &&
+        current?.status === "cancelled" &&
+        current?.paymentStatus === "refund_pending"
+      ) {
+        auditCallback({
+          endpoint,
+          tranId,
+          orderId: String(order._id),
+          case: "REFUND_PENDING_EXISTS",
+          action: "none",
+        });
+        return sendCallbackResponse(req, res, {
+          httpStatus: 200,
+          json: {
+            received: true,
+            message: "Already processed — refund pending; order left unchanged.",
+            orderStatus: current.status,
+            paymentStatus: current.paymentStatus,
+          },
+          redirect: "success",
+          tranId,
+        });
+      }
       auditCallback({
         endpoint,
         tranId,
         orderId: String(order._id),
         case: "C3_FAILED",
-        action: `no write (${write.reason})`,
+        action: "aborted (state changed or already processed)",
       });
       return sendCallbackResponse(req, res, {
         httpStatus: 200,
         json: {
           received: true,
-          message:
-            write.reason === "record-exists"
-              ? "Already processed."
-              : "Order state changed — no changes were made.",
+          message: currentPayment ? "Already processed." : "Order state changed — no changes were made.",
         },
-        redirect: paidNow ? "success" : endpoint,
+        redirect: endpoint,
         tranId,
       });
     }
@@ -1153,6 +1296,241 @@ async function handleVerificationCallback(
   }
 }
 
+/**
+ * Signed VALID IPN handling (v5). The signature has already been
+ * verified by the caller. A VALID IPN never confirms an order or
+ * deducts inventory on its signature alone: the existing Step 5
+ * Validation API check must pass, then the single atomic commit
+ * runs. Terminal committed states (R1a/R1b/R1c/R1e) are acknowledged
+ * with zero writes; authenticated conflicts are audit-logged.
+ */
+async function handleIpnValid(
+  order: any,
+  valId: string,
+  cardType: string,
+  res: any,
+): Promise<void> {
+  const tranId: string = order.tranId;
+  const orderId = String(order._id);
+
+  if (!valId) {
+    auditCallback({
+      endpoint: "ipn",
+      tranId,
+      orderId,
+      case: "IPN_SIGNATURE_REJECTED",
+      reason: "uncovered-critical-field",
+      action: "none",
+    });
+    res.status(200).json({ received: true, message: "Unverified transaction — no Payment created." });
+    return;
+  }
+
+  const verification = await verifyGatewayForOrder(order, valId);
+  if (!verification.ok) {
+    const existing: any = await findExistingPayment(orderId, tranId);
+    auditCallback({ endpoint: "ipn", tranId, orderId, case: "IPN_UNVERIFIED", action: "none" });
+    if (existing) {
+      const fresh: any = await findOrderByTranId(tranId);
+      res.status(200).json({
+        received: true,
+        message: "Already processed.",
+        orderStatus: fresh?.status,
+        paymentStatus: fresh?.paymentStatus,
+      });
+      return;
+    }
+    res.status(200).json({ received: true, message: "Unverified transaction — no Payment created." });
+    return;
+  }
+
+  const outcome = await commitValidatedPayment(order, { valId, cardType });
+
+  if (outcome.classification === "committed" || outcome.classification === "healed_claim") {
+    auditCallback({
+      endpoint: "ipn",
+      tranId,
+      orderId,
+      case: "IPN_VALID",
+      action:
+        outcome.state === "refund_pending"
+          ? "record=VALID, order cancelled/refund_pending (no deduction)"
+          : "record=VALID, order confirmed/paid, inventory deducted",
+    });
+    res.status(200).json({
+      success: true,
+      paymentId: outcome.paymentId,
+      message:
+        outcome.state === "refund_pending"
+          ? "IPN processed as VALID — harvest unavailable, refund pending."
+          : "IPN processed as VALID.",
+      orderStatus: outcome.orderStatus,
+      paymentStatus: outcome.paymentStatus,
+    });
+    return;
+  }
+
+  if (outcome.classification === "refund_pending_existing") {
+    // R1e: legitimate stock-exhaustion state — normal idempotent
+    // outcome, explicitly NOT a conflict.
+    auditCallback({ endpoint: "ipn", tranId, orderId, case: "REFUND_PENDING_EXISTS", action: "none" });
+    res.status(200).json({
+      received: true,
+      message: "Already processed.",
+      orderStatus: outcome.orderStatus,
+      paymentStatus: outcome.paymentStatus,
+    });
+    return;
+  }
+
+  if (outcome.classification === "already_paid") {
+    auditCallback({ endpoint: "ipn", tranId, orderId, case: "IPN_VALID", action: "already processed" });
+    res.status(200).json({
+      received: true,
+      message: "Already processed.",
+      orderStatus: outcome.orderStatus,
+      paymentStatus: outcome.paymentStatus,
+    });
+    return;
+  }
+
+  if (outcome.classification === "conflict_record") {
+    auditCallback({ endpoint: "ipn", tranId, orderId, case: "CONFLICT_VALID_AFTER_RECORD", action: "none" });
+    res.status(200).json({
+      received: true,
+      message: "Already processed — conflicting VALID IPN ignored.",
+      orderStatus: outcome.orderStatus,
+      paymentStatus: outcome.paymentStatus,
+    });
+    return;
+  }
+
+  if (outcome.classification === "conflict_failed_no_record") {
+    auditCallback({ endpoint: "ipn", tranId, orderId, case: "CONFLICT_VALID_AFTER_FAILED_ORDER", action: "none" });
+    res.status(200).json({
+      received: true,
+      message: "Already processed — conflicting VALID IPN ignored.",
+      orderStatus: outcome.orderStatus,
+      paymentStatus: outcome.paymentStatus,
+    });
+    return;
+  }
+
+  res.status(200).json({
+    received: true,
+    message: "Already processed.",
+    orderStatus: outcome.orderStatus,
+    paymentStatus: outcome.paymentStatus,
+  });
+}
+
+/**
+ * Signed FAILED/CANCELLED IPN handling (v5). The signature and the
+ * transaction match have already been verified by the caller. Only
+ * this path creates FAILED/CANCELLED Payment records, atomically
+ * with the order failure transition; inventory is never touched.
+ * Existing records are immutable (R1b); conflicts are acknowledged
+ * and audit-logged, never silently applied.
+ */
+async function handleIpnFailure(
+  order: any,
+  status: "FAILED" | "CANCELLED",
+  cardType: string,
+  res: any,
+): Promise<void> {
+  const tranId: string = order.tranId;
+  const orderId = String(order._id);
+
+  const write = await persistVerifiedStatus(order, status, cardType);
+  if (write.written) {
+    const payment: any = await findExistingPayment(orderId, tranId);
+    auditCallback({
+      endpoint: "ipn",
+      tranId,
+      orderId,
+      case: "IPN_" + status,
+      action: "order failed, record=" + status,
+    });
+    res.status(200).json({
+      received: true,
+      success: true,
+      paymentId: payment ? String(payment._id) : "",
+      message: "IPN processed as " + status + " — order marked failed.",
+      orderStatus: "failed",
+      paymentStatus: "unpaid",
+    });
+    return;
+  }
+
+  // Committed-state re-read: describe reality, never this attempt.
+  const fresh: any = await findOrderByTranId(tranId);
+  const current: any = await findExistingPayment(orderId, tranId);
+
+  if (
+    current?.status === "VALID" &&
+    fresh?.status === "cancelled" &&
+    fresh?.paymentStatus === "refund_pending"
+  ) {
+    auditCallback({ endpoint: "ipn", tranId, orderId, case: "REFUND_PENDING_EXISTS", action: "none" });
+    res.status(200).json({
+      received: true,
+      message: "Already processed.",
+      orderStatus: fresh.status,
+      paymentStatus: fresh.paymentStatus,
+    });
+    return;
+  }
+
+  if (current?.status === "FAILED" || current?.status === "CANCELLED") {
+    if (current.status === status) {
+      auditCallback({ endpoint: "ipn", tranId, orderId, case: "IPN_" + status, action: "already processed" });
+      res.status(200).json({
+        received: true,
+        message: "Already processed.",
+        orderStatus: fresh?.status,
+        paymentStatus: fresh?.paymentStatus,
+      });
+    } else {
+      auditCallback({ endpoint: "ipn", tranId, orderId, case: "CONFLICT_IPN_AFTER_RECORD", action: "none" });
+      res.status(200).json({
+        received: true,
+        message: "Already processed — conflicting IPN ignored.",
+        orderStatus: fresh?.status,
+        paymentStatus: fresh?.paymentStatus,
+      });
+    }
+    return;
+  }
+
+  if (current?.status === "VALID") {
+    auditCallback({ endpoint: "ipn", tranId, orderId, case: "CONFLICT_IPN_AFTER_RECORD", action: "none" });
+    res.status(200).json({
+      received: true,
+      message: "Already processed — conflicting IPN ignored.",
+      orderStatus: fresh?.status,
+      paymentStatus: fresh?.paymentStatus,
+    });
+    return;
+  }
+
+  auditCallback({
+    endpoint: "ipn",
+    tranId,
+    orderId,
+    case: "IPN_" + status,
+    action: "no write (" + write.reason + ")",
+  });
+  res.status(200).json({
+    received: true,
+    message:
+      write.reason === "already-paid"
+        ? "Already processed."
+        : "Order state changed — no changes were made.",
+    orderStatus: fresh?.status,
+    paymentStatus: fresh?.paymentStatus,
+  });
+}
+
 /** Callback handlers mapped by name. */
 const callbackHandlers = {
   /** SUCCESS callback.
@@ -1197,38 +1575,29 @@ const callbackHandlers = {
         });
       }
 
-      // 7. Create Payment record idempotently — only after all trusted
-      //    checks pass. Repeated success callbacks are guaranteed not to
-      //    create duplicate VALID records. The (orderId, tranId) key
-      //    ensures the first record's status is preserved.
-      const { payment } = await createPaymentIdempotent(
-        String(order._id),
-        order.tranId,
-        "VALID",
-        {
-          valId: val_id,
-          amount: order.totalAmount,
-          currency: "BDT",
-          cardType: card_type || "",
-          buyerEmail: order.buyerEmail,
-          operatorEmail: order.operatorEmail,
-          cropName: order.cropName,
-          batchId: String(order.batchId),
-        }
-      );
-
-      // 8. Ensure this transaction's Payment record is VALID (a VALID
-      //    record is never downgraded; repeated calls are a no-op).
-      const validPayment = await ensureValidPayment(payment);
-
-      // 9. Finalize: verify the order ↔ payment relationship, then
-      //    confirm the order and atomically deduct inventory in one
-      //    transaction. Idempotent — repeated/concurrent success
-      //    callbacks deduct inventory at most once.
-      const finalization = await finalizeValidatedPayment(
-        String(order._id),
-        validPayment,
-      );
+      // 7.-9. ONE atomic commit (v5): VALID Payment insert + conditional
+      //    Batch deduction + conditional Order transition in a single
+      //    MongoDB transaction (Payment -> Batch -> Order lock order).
+      //    Terminal committed states (R1a paid, R1b immutable failure
+      //    record, R1c failed order, R1e VALID + refund_pending) are
+      //    classified and reported with zero writes.
+      const outcome = await commitValidatedPayment(order, {
+        valId: val_id,
+        cardType: card_type || "",
+      });
+      if (outcome.classification.startsWith("conflict")) {
+        auditCallback({
+          endpoint: "success",
+          tranId: order.tranId,
+          orderId: String(order._id),
+          case:
+            outcome.classification === "conflict_record"
+              ? "CONFLICT_VALID_AFTER_RECORD"
+              : "CONFLICT_VALID_AFTER_FAILED_ORDER",
+          action: "none",
+        });
+      }
+      const finalization = outcome;
 
       return sendSuccessCallbackResponse(req, res, {
         httpStatus: 200,
@@ -1241,7 +1610,7 @@ const callbackHandlers = {
                 ? "Payment validated. The order was not modified."
                 : "Payment validated",
           data: {
-            paymentId: String(validPayment._id),
+            paymentId: outcome.paymentId ?? "",
             orderTranId: order.tranId,
             orderStatus: finalization.orderStatus,
             paymentStatus: finalization.paymentStatus,
@@ -1263,144 +1632,113 @@ const callbackHandlers = {
     }
   },
 
-  /** FAIL callback (Task 14, Step 6 — approved v4 matrix).
+  /** FAIL callback (Task 14, Step 6 + v5).
    *  A pure verification trigger: the endpoint name never classifies the
    *  transaction. The credential-authenticated Order Query API result is
    *  the only source of truth — only an authenticated FAILED result with
-   *  matching amount/currency writes (order→failed + one FAILED Payment,
-   *  in one transaction; Batch excluded). VALID/VALIDATED, PENDING,
-   *  no-record, mismatch and unavailable outcomes perform ZERO writes.
-   *  Browser clients get an HTTP 303 redirect to /payment/fail; JSON
-   *  callers keep the JSON response.
+   *  matching amount/currency writes, and browser writes are limited to
+   *  the guarded order transition pending/unpaid -> failed (NO Payment
+   *  record is ever created here; the signed IPN authors FAILED/
+   *  CANCELLED records). VALID/VALIDATED, PENDING, no-record, mismatch
+   *  and unavailable outcomes perform ZERO writes. Browser clients get
+   *  an HTTP 303 redirect to /payment/fail; JSON callers keep JSON.
    */
   fail: async (req: any, res: any) => {
     await handleVerificationCallback("fail", req, res);
   },
 
-  /** CANCEL callback (Task 14, Step 6 — approved v4 matrix).
-   *  Identical to the fail endpoint: a verification trigger only. An
-   *  authenticated FAILED result is recorded FAILED (never CANCELLED —
-   *  the gateway exposes no authenticated cancellation signal); every
-   *  other outcome performs ZERO writes. Browser clients get an HTTP
-   *  303 redirect to /payment/cancel; JSON callers keep JSON.
+  /** CANCEL callback (Task 14, Step 6 + v5).
+   *  Identical verification trigger to /fail: an authenticated FAILED
+   *  Query result fails the ORDER only; a CANCELLED Payment record is
+   *  NEVER fabricated from this endpoint (only a signed CANCELLED IPN
+   *  authors one); every other outcome performs ZERO writes. Browser
+   *  clients get an HTTP 303 redirect to /payment/cancel; JSON callers
+   *  keep JSON.
    */
   cancel: async (req: any, res: any) => {
     await handleVerificationCallback("cancel", req, res);
   },
 
-  /** IPN callback (Task 14, Step 5).
-   *  - Fully validates the transaction server-side EXACTLY like the
-   *    success callback (`verifyGatewayForOrder`: status SUCCESS +
-   *    tran_id + amount + BDT, all against THIS order). An IPN is
-   *    unauthenticated input: without that verification nothing is
-   *    created and the Order/Batch are never touched.
-   *  - Uses the (orderId, tranId) upsert key; status is set only on
-   *    insert, so the first record's status is preserved against
-   *    concurrent callbacks and no duplicate record can be created.
-   *  - Runs the same order finalization as the success callback
-   *    (confirm + atomic inventory deduction, or cancel + refund
-   *    pending), so IPN and success callback stay mutually idempotent:
-   *    whichever verified callback arrives first finalizes, the rest
-   *    are no-ops and never deduct inventory twice.
-   *  - An existing VALID Payment is never rewritten; it is finalized
-   *    only on a fully verified request, so a later valid callback can
-   *    always complete a payment that failed mid-finalization.
+  /** IPN callback (Task 14 v5 — authenticated IPN status processing).
+   *  Always JSON, never a redirect. Order of operations:
+   *  1. Verify the SSLCommerz signature FIRST (verify_sign/verify_key
+   *     MD5 procedure over the exact received fields) — an invalid or
+   *     unsigned IPN is acknowledged with ZERO database access.
+   *  2. Match the transaction to its order: tran_id resolves the
+   *     order; amount must equal the order total; currency must be
+   *     BDT; store_id was already matched to the configured merchant
+   *     during signature verification.
+   *  3. Dispatch on the authenticated status: VALID runs the existing
+   *     Step 5 Validation API + atomic commit (signature alone never
+   *     confirms or deducts); FAILED/CANCELLED persist their immutable
+   *     records atomically with the order failure transition;
+   *     EXPIRED/UNATTEMPTED/unsupported statuses are acknowledged with
+   *     zero writes and an audit entry (no invented enum values).
    */
   ipn: async (req: any, res: any) => {
     try {
-      const { val_id, tran_id, card_type } = parseCallbackBody(req.body);
+      const config = loadSslCommerzConfig();
+      const sig = verifyIpnSignature(req.body, {
+        storePassword: config.storePassword,
+        storeId: config.storeId,
+      });
+      if (!sig.ok) {
+        auditCallback({
+          endpoint: "ipn",
+          case: "IPN_SIGNATURE_REJECTED",
+          reason: sig.reason,
+          action: "none",
+        });
+        return res
+          .status(200)
+          .json({ received: true, message: "Invalid IPN signature — no changes were made." });
+      }
 
-      // 1. Find the order by its server-stored tranId.
-      const order: any = await findOrderByTranId(tran_id);
+      const body = req.body as Record<string, unknown>;
+      const status = body.status as string;
+      const tranId = body.tran_id as string;
+      const cardType = typeof body.card_type === "string" ? body.card_type : "";
+      const valId = typeof body.val_id === "string" ? body.val_id : "";
+
+      const order: any = await findOrderByTranId(tranId);
       if (!order) {
+        auditCallback({ endpoint: "ipn", tranId, case: "IPN_UNKNOWN_TRANSACTION", action: "none" });
         return res.status(200).json({ received: true, message: "Unknown transaction." });
       }
 
-      // 2. Full server-side verification against THIS order — identical
-      //    to the success callback. An unverified IPN creates nothing
-      //    and never touches the Order or Batch.
-      let verification: GatewayVerification = {
-        ok: false,
-        status: 400,
-        code: "VALIDATION_FAILED",
-        message: "SSLCommerz validation was not performed.",
-      };
-      if (val_id) {
-        verification = await verifyGatewayForOrder(order, val_id);
-      }
-
-      // 3. Idempotency: a VALID Payment for this (order, tran) already
-      //    exists — never create a duplicate, never rewrite it.
-      //    Finalization still runs (a previous callback may have created
-      //    the Payment but failed before finalizing), but ONLY on a
-      //    fully verified request, so unauthenticated input can never
-      //    move inventory or transition the order.
-      const existingValid: any = await Payment.findOne({
-        orderId: String(order._id),
-        tranId: order.tranId,
-        status: "VALID",
-      }).lean();
-      if (existingValid) {
-        if (!verification.ok) {
-          return res.status(200).json({ received: true, message: "Already processed." });
-        }
-        const finalization = await finalizeValidatedPayment(
-          String(order._id),
-          existingValid,
-        );
-        return res.status(200).json({
-          received: true,
-          message: "Already processed.",
-          orderStatus: finalization.orderStatus,
-          paymentStatus: finalization.paymentStatus,
+      const amount = Number(body.amount as string);
+      if (!Number.isFinite(amount) || amount !== order.totalAmount || body.currency !== "BDT") {
+        auditCallback({
+          endpoint: "ipn",
+          tranId,
+          orderId: String(order._id),
+          case: "IPN_MISMATCH",
+          action: "none",
         });
-      }
-
-      // 4. Create the VALID Payment only after full verification — the
-      //    same rule as the success callback. Unverified IPNs create no
-      //    Payment and leave the Order unchanged (never a FAILED /
-      //    CANCELLED record either).
-      if (!verification.ok) {
         return res
           .status(200)
-          .json({ received: true, message: "Unverified transaction — no Payment created." });
+          .json({ received: true, message: "IPN transaction did not match this order — no changes were made." });
       }
 
-      const { payment } = await createPaymentIdempotent(
-        String(order._id),
-        order.tranId,
-        "VALID",
-        {
-          valId: val_id,
-          amount: order.totalAmount,
-          currency: "BDT",
-          cardType: card_type || "",
-          buyerEmail: order.buyerEmail,
-          operatorEmail: order.operatorEmail,
-          cropName: order.cropName,
-          batchId: String(order.batchId),
-        },
-      );
+      if (status === "VALID") {
+        return await handleIpnValid(order, valId, cardType, res);
+      }
+      if (status === "FAILED" || status === "CANCELLED") {
+        return await handleIpnFailure(order, status, cardType, res);
+      }
 
-      // 5. Finalize exactly like the success callback (same transaction,
-      //    same single-winner guard): confirm + deduct, or cancel +
-      //    refund pending. Concurrent IPN/success callbacks for the same
-      //    transaction therefore deduct inventory at most once.
-      const validPayment = await ensureValidPayment(payment);
-      const finalization = await finalizeValidatedPayment(
-        String(order._id),
-        validPayment,
-      );
-      return res.status(200).json({
-        success: true,
-        paymentId: String(validPayment._id),
-        message:
-          finalization.state === "refund_pending"
-            ? "IPN processed as VALID — harvest unavailable, refund pending."
-            : "IPN processed as VALID.",
-        orderStatus: finalization.orderStatus,
-        paymentStatus: finalization.paymentStatus,
+      // EXPIRED / UNATTEMPTED / unsupported: acknowledge, audit, zero writes.
+      auditCallback({
+        endpoint: "ipn",
+        tranId,
+        orderId: String(order._id),
+        case: "IPN_UNSUPPORTED_STATUS",
+        detail: status,
+        action: "none",
       });
+      return res
+        .status(200)
+        .json({ received: true, message: "IPN status acknowledged — no changes were made." });
     } catch (err: any) {
       if (err instanceof HttpError) {
         return res.status(err.status).json({ error: err.code, message: err.message });

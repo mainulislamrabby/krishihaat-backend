@@ -24,8 +24,13 @@ if (!MONGO_URL) {
   throw new Error("MONGO_URL is not set. Add it to the backend .env file.");
 }
 
-/** Database name — must match the frontend's `client.db(...)` call. */
-const DB_NAME = "krishihaat";
+/**
+ * Database name — must match the frontend's `client.db(...)` call.
+ * Defaults to `krishihaat`; `MONGO_DB_NAME` overrides it (used by the
+ * test suites to target the isolated `krishihaat_test` database —
+ * production code never sets it).
+ */
+const DB_NAME = process.env.MONGO_DB_NAME ?? "krishihaat";
 
 let client: MongoClient | null = null;
 
