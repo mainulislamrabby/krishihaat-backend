@@ -64,6 +64,7 @@ app.use("/api/operator", operatorRoutes);
 // Admin dashboard endpoints (Task 19) - verified by JWT + admin role.
 app.use("/api/admin", adminRoutes);
 
+
 // AI assistant (Task 15) - authenticated users of any role
 // (see src/modules/ai/; verifyToken only, no conversation storage).
 app.use("/api/ai", aiRoutes);
