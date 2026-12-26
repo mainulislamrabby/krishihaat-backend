@@ -144,11 +144,20 @@ export function resetGatewayStubs(): void {
   queryResponder = defaultQuery;
 }
 
-/** A Validation API response that Step 5 accepts for this order. */
-export function validateSuccess(order: AnyRecord): AnyRecord {
+/** A Validation API response that Step 5 accepts for this order.
+ *  Documented shape (order-validation.html): status VALID (first call)
+ *  or VALIDATED (repeat call), tran_id, echoed val_id, amount, currency.
+ *  `valId` must be the actually-submitted id; `status` lets repeat-
+ *  validation tests simulate the VALIDATED response. */
+export function validateSuccess(
+  order: AnyRecord,
+  valId: string,
+  status: "VALID" | "VALIDATED" = "VALID",
+): AnyRecord {
   return {
-    status: "SUCCESS",
-    trx_id: order.tranId,
+    status,
+    tran_id: order.tranId,
+    val_id: valId,
     amount: String(order.totalAmount),
     currency: "BDT",
   };

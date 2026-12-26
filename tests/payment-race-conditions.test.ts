@@ -163,7 +163,7 @@ test("6b. duplicate signed CANCELLED concurrent x3: one record", async () => {
 
 async function raceValidVsFailure(failureStatus: string, validFirst: boolean) {
   const { order } = await setup();
-  setValidateResponder(() => validateSuccess(order));
+  setValidateResponder((valId) => validateSuccess(order, valId));
   const valid = () => signed(order, { status: "VALID" });
   const failure = () => signed(order, { status: failureStatus });
   if (validFirst) {
@@ -209,7 +209,7 @@ test("8b. signed VALID races signed CANCELLED (failure fired first)", async () =
 
 test("9a. delayed signed VALID after FAILED record: conflict, zero writes", async () => {
   const { order } = await setup();
-  setValidateResponder(() => validateSuccess(order));
+  setValidateResponder((valId) => validateSuccess(order, valId));
   await signed(order, { status: "FAILED" });
   const before = await observeState(order.tranId);
   const res = await signed(order, { status: "VALID" });
@@ -225,7 +225,7 @@ test("9a. delayed signed VALID after FAILED record: conflict, zero writes", asyn
 
 test("9a2. delayed signed VALID after CANCELLED record: conflict, zero writes", async () => {
   const { order } = await setup();
-  setValidateResponder(() => validateSuccess(order));
+  setValidateResponder((valId) => validateSuccess(order, valId));
   await signed(order, { status: "CANCELLED" });
   const res = await signed(order, { status: "VALID" });
   assert.equal(res.status, 200);
@@ -238,7 +238,7 @@ test("9a2. delayed signed VALID after CANCELLED record: conflict, zero writes", 
 
 test("9b. delayed signed VALID after browser C3 (FAILED record exists): conflict, zero writes", async () => {
   const { order } = await setup();
-  setValidateResponder(() => validateSuccess(order));
+  setValidateResponder((valId) => validateSuccess(order, valId));
   await browserC3(order);
   let state = await observeState(order.tranId);
   assert.equal(state.order.status, "failed");
@@ -263,7 +263,7 @@ test("9c. delayed signed VALID after legacy failed order WITHOUT record: never r
     status: "failed",
     paymentStatus: "unpaid",
   });
-  setValidateResponder(() => validateSuccess(order));
+  setValidateResponder((valId) => validateSuccess(order, valId));
   const res = await signed(order, { status: "VALID" });
   assert.equal(res.status, 200);
   assert.match(String(res.body.message), /conflicting VALID/);
@@ -276,7 +276,7 @@ test("9c. delayed signed VALID after legacy failed order WITHOUT record: never r
 
 test("10a. concurrent success callback + signed VALID IPN: deducted exactly once", async () => {
   const { order } = await setup();
-  setValidateResponder(() => validateSuccess(order));
+  setValidateResponder((valId) => validateSuccess(order, valId));
   const [s, i] = await Promise.all([
     postCallback("/callback/success", {
       tran_id: order.tranId,
@@ -300,7 +300,7 @@ test("10a. concurrent success callback + signed VALID IPN: deducted exactly once
 
 test("10b. atomicity: forced failure inside commit rolls back Payment+Batch+Order", async () => {
   const { order } = await setup();
-  setValidateResponder(() => validateSuccess(order));
+  setValidateResponder((valId) => validateSuccess(order, valId));
   const { Batch } = getModels();
   const original = Batch.findOneAndUpdate;
   let calls = 0;
@@ -332,7 +332,7 @@ test("10b. atomicity: forced failure inside commit rolls back Payment+Batch+Orde
 
 test("10d. duplicate-key recovery: competing VALID commit against FAILED record overwrites nothing", async () => {
   const { order } = await setup();
-  setValidateResponder(() => validateSuccess(order));
+  setValidateResponder((valId) => validateSuccess(order, valId));
   await signed(order, { status: "FAILED" });
   const before = await observeState(order.tranId);
   const res = await postCallback("/callback/success", {
@@ -355,7 +355,7 @@ test("10d. duplicate-key recovery: competing VALID commit against FAILED record 
 
 test("10e. duplicate-key recovery: competing FAILED IPN against VALID record overwrites nothing", async () => {
   const { order } = await setup();
-  setValidateResponder(() => validateSuccess(order));
+  setValidateResponder((valId) => validateSuccess(order, valId));
   await signed(order, { status: "VALID" });
   const before = await observeState(order.tranId);
   const res = await signed(order, { status: "FAILED" });

@@ -42,7 +42,7 @@ function assertUntouched(state: any, order: any, batchKg: number) {
 
 test("valid signature: VALID IPN confirms + deducts via Step 5", async () => {
   const { batch, order } = await setup();
-  setValidateResponder(() => validateSuccess(order));
+  setValidateResponder((valId) => validateSuccess(order, valId));
   const signed = signIpn(ipnFields(order));
   const res = await postCallback("/callback/ipn", signed);
   assert.equal(res.status, 200);

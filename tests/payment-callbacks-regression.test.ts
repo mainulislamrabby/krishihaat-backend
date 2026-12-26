@@ -250,7 +250,7 @@ test("spoofed browser fields are ignored: endpoint status cannot classify", asyn
 
 test("Step 5 success callback: VALID record + confirmed/paid + one deduction", async () => {
   const { order } = await setup();
-  setValidateResponder(() => validateSuccess(order));
+  setValidateResponder((valId) => validateSuccess(order, valId));
   const res = await postCallback("/callback/success", {
     tran_id: order.tranId,
     val_id: "VAL1",
@@ -271,7 +271,7 @@ test("Step 5 success callback: VALID record + confirmed/paid + one deduction", a
 
 test("Step 5 repeat success callbacks: idempotent, deducted exactly once", async () => {
   const { order } = await setup();
-  setValidateResponder(() => validateSuccess(order));
+  setValidateResponder((valId) => validateSuccess(order, valId));
   const body = {
     tran_id: order.tranId,
     val_id: "VAL1",
@@ -310,7 +310,7 @@ test("Step 5 validation failure: 400, no record, no deduction", async () => {
 test("Step 5 val_id belonging to another order never validates here", async () => {
   const { order } = await setup();
   const other = { tranId: "OTHERORDER", totalAmount: order.totalAmount };
-  setValidateResponder(() => validateSuccess(other as any));
+  setValidateResponder((valId) => validateSuccess(other as any, valId));
   const res = await postCallback("/callback/success", {
     tran_id: order.tranId,
     val_id: "VALOTHER",
@@ -326,9 +326,145 @@ test("Step 5 val_id belonging to another order never validates here", async () =
   assert.equal(Number(state.batch.availableKg), 100);
 });
 
+// --- Validation API response contract (documented shape) ---
+
+async function expectValidationRejection(responder: (valId: string) => any) {
+  const { order } = await setup();
+  setValidateResponder(responder);
+  const res = await postCallback("/callback/success", {
+    tran_id: order.tranId,
+    val_id: "VALCASE",
+    status: "VALID",
+    amount: String(order.totalAmount),
+    currency: "BDT",
+    card_type: "VISA-Test",
+  });
+  assert.equal(res.status, 400);
+  const state = await observeState(order.tranId);
+  assert.equal(state.order.status, "pending");
+  assert.equal(state.order.paymentStatus, "unpaid");
+  assert.equal(state.payments.length, 0);
+  assert.equal(Number(state.batch.availableKg), 100);
+  return { order, res };
+}
+
+test("Validation contract: VALIDATED status is accepted (success callback)", async () => {
+  const { order } = await setup();
+  setValidateResponder((valId) => validateSuccess(order, valId, "VALIDATED"));
+  const res = await postCallback("/callback/success", {
+    tran_id: order.tranId,
+    val_id: "VALCASE",
+    status: "VALID",
+    amount: String(order.totalAmount),
+    currency: "BDT",
+    card_type: "VISA-Test",
+  });
+  assert.equal(res.status, 200);
+  const state = await observeState(order.tranId);
+  assert.equal(state.order.status, "confirmed");
+  assert.equal(state.payments.length, 1);
+  assert.equal(state.payments[0].status, "VALID");
+  assert.equal(Number(state.batch.availableKg), 98);
+});
+
+test("Validation contract: mismatched amount is rejected, zero writes", async () => {
+  const { order } = await setup();
+  await expectValidationRejection((valId) => ({
+    ...validateSuccess(order, valId),
+    amount: String(Number(order.totalAmount) + 1),
+  }));
+});
+
+test("Validation contract: wrong currency is rejected, zero writes", async () => {
+  const { order } = await setup();
+  await expectValidationRejection((valId) => ({
+    ...validateSuccess(order, valId),
+    currency: "USD",
+  }));
+});
+
+test("Validation contract: missing tran_id is rejected, zero writes", async () => {
+  const { order } = await setup();
+  await expectValidationRejection((valId) => {
+    const r: any = validateSuccess(order, valId);
+    delete r.tran_id;
+    return r;
+  });
+});
+
+test("Validation contract: missing status is rejected, zero writes", async () => {
+  const { order } = await setup();
+  await expectValidationRejection((valId) => {
+    const r: any = validateSuccess(order, valId);
+    delete r.status;
+    return r;
+  });
+});
+
+test("Validation contract: empty response is rejected, zero writes", async () => {
+  await expectValidationRejection(() => ({}));
+});
+
+test("Validation contract: missing returned val_id is rejected, zero writes", async () => {
+  const { order } = await setup();
+  await expectValidationRejection((valId) => {
+    const r: any = validateSuccess(order, valId);
+    delete r.val_id;
+    return r;
+  });
+});
+
+test("Validation contract: mismatched returned val_id is rejected, zero writes", async () => {
+  const { order } = await setup();
+  await expectValidationRejection((valId) => ({
+    ...validateSuccess(order, valId),
+    val_id: "SOMEONE-ELSES-VAL",
+  }));
+});
+
+test("Validation contract: malformed amount is rejected, zero writes", async () => {
+  const { order } = await setup();
+  await expectValidationRejection((valId) => ({
+    ...validateSuccess(order, valId),
+    amount: "not-a-number",
+  }));
+});
+
+test("Validation contract: duplicate VALID then VALIDATED deducts inventory only once", async () => {
+  const { order } = await setup();
+  let calls = 0;
+  setValidateResponder((valId) => {
+    calls += 1;
+    return validateSuccess(order, valId, calls === 1 ? "VALID" : "VALIDATED");
+  });
+  const body = {
+    tran_id: order.tranId,
+    val_id: "VALDUP2",
+    status: "VALID",
+    amount: String(order.totalAmount),
+    currency: "BDT",
+    card_type: "VISA-Test",
+  };
+  const first = await postCallback("/callback/success", body);
+  assert.equal(first.status, 200);
+  const second = await postCallback("/callback/success", body);
+  assert.equal(second.status, 200);
+  // Signed VALID IPN afterwards: validation now returns VALIDATED too.
+  const ipn = await postCallback(
+    "/callback/ipn",
+    signIpn(ipnFields(order, { val_id: "VALDUP2" })),
+  );
+  assert.equal(ipn.status, 200);
+  const state = await observeState(order.tranId);
+  assert.equal(state.payments.length, 1);
+  assert.equal(state.payments[0].status, "VALID");
+  assert.equal(state.order.status, "confirmed");
+  assert.equal(Number(state.batch.availableKg), 98);
+});
+
 test("stock exhaustion: VALID kept, order cancelled/refund_pending, batch untouched", async () => {
   const { order, batch } = await setup({ availableKg: 1 });
-  setValidateResponder(() => validateSuccess(order));
+  setValidateResponder((valId) => validateSuccess(order, valId));
   const res = await postCallback("/callback/success", {
     tran_id: order.tranId,
     val_id: "VALX",
@@ -349,7 +485,7 @@ test("stock exhaustion: VALID kept, order cancelled/refund_pending, batch untouc
 
 test("R1e: duplicate success + duplicate signed VALID IPN after exhaustion are idempotent", async () => {
   const { order } = await setup({ availableKg: 1 });
-  setValidateResponder(() => validateSuccess(order));
+  setValidateResponder((valId) => validateSuccess(order, valId));
   const successBody = {
     tran_id: order.tranId,
     val_id: "VALX",
@@ -390,7 +526,7 @@ test("R1e: duplicate success + duplicate signed VALID IPN after exhaustion are i
 
 test("R1e: failure signals against the refund-pending state write nothing", async () => {
   const { order } = await setup({ availableKg: 1 });
-  setValidateResponder(() => validateSuccess(order));
+  setValidateResponder((valId) => validateSuccess(order, valId));
   await postCallback("/callback/success", {
     tran_id: order.tranId,
     val_id: "VALX",
@@ -423,7 +559,7 @@ test("no overselling: second order cannot drive availableKg negative", async () 
   const order1 = await seedOrder(batch, { quantityKg: 2, pricePerKg: 100 });
   const order2 = await seedOrder(batch, { quantityKg: 2, pricePerKg: 100 });
   setValidateResponder((valId: string) =>
-    valId === "V1" ? validateSuccess(order1) : validateSuccess(order2),
+    valId === "V1" ? validateSuccess(order1, valId) : validateSuccess(order2, valId),
   );
   const cb = (o: any, v: string) =>
     postCallback("/callback/success", {

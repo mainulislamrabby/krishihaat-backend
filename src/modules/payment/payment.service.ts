@@ -418,8 +418,9 @@ export async function commitValidatedPayment(
 }
 
 /** Validate a transaction via SSLCommerz's Validation API.
- *  Requires a valId; if valId is missing or validation fails,
- *  the returned status will NOT be "SUCCESS".
+ *  Requires a valId; if valId is missing or validation fails, the
+ *  returned status will NOT be a documented success status
+ *  ("VALID" / "VALIDATED").
  */
 async function validateGateway(valId: string): Promise<{ status: string; result: unknown }> {
   const sslcz: any = new SSLCommerzPayment(
@@ -445,11 +446,19 @@ type GatewayVerification =
  *
  * Used identically by the success callback and the IPN callback, so a
  * Payment is created as VALID — and an order is finalized — only when
- * the server-side SSLCommerz Validation API confirms ALL of:
- *   - status === "SUCCESS"
+ * the server-side SSLCommerz Validation API confirms ALL of (documented
+ * response contract, order-validation.html):
+ *   - status is "VALID" (first successful validation) or "VALIDATED"
+ *     (successful transaction already validated previously — expected
+ *     on repeat/duplicate callbacks, and equally authoritative)
  *   - the returned tran_id is THIS order's tranId
+ *   - the returned val_id exactly echoes the submitted valId
  *   - the returned amount equals THIS order's totalAmount
  *   - the returned currency is BDT
+ * APIConnect or any other response field is never treated as proof of
+ * payment success. A VALIDATED result follows the exact same
+ * idempotency/committed-state classification as VALID downstream, so
+ * repeat validations can never deduct inventory twice.
  *
  * A valid val_id that belongs to a DIFFERENT transaction (or a different
  * amount) therefore never validates against this order, and an
@@ -463,17 +472,22 @@ async function verifyGatewayForOrder(
 ): Promise<GatewayVerification> {
   const { status: valStatus, result } = await validateGateway(valId);
 
-  if (valStatus !== "SUCCESS") {
+  if (valStatus !== "VALID" && valStatus !== "VALIDATED") {
     return {
       ok: false,
       status: 400,
       code: "VALIDATION_FAILED",
-      message: "SSLCommerz validation did not return SUCCESS.",
+      message: "SSLCommerz validation did not return a successful status.",
     };
   }
 
-  const returnedTranId: string = (result as { trx_id?: string })?.trx_id || "";
-  if (returnedTranId !== order.tranId) {
+  const r: Record<string, unknown> =
+    result && typeof result === "object"
+      ? (result as Record<string, unknown>)
+      : {};
+
+  const returnedTranId: string = typeof r.tran_id === "string" ? r.tran_id : "";
+  if (returnedTranId === "" || returnedTranId !== order.tranId) {
     return {
       ok: false,
       status: 400,
@@ -482,10 +496,24 @@ async function verifyGatewayForOrder(
     };
   }
 
-  const returnedAmount: number = Number(
-    (result as { amount?: string })?.amount || "0",
-  );
-  if (returnedAmount !== order.totalAmount) {
+  const returnedValId: string = typeof r.val_id === "string" ? r.val_id : "";
+  if (returnedValId === "" || returnedValId !== valId) {
+    return {
+      ok: false,
+      status: 400,
+      code: "VAL_ID_MISMATCH",
+      message: "SSLCommerz returned val_id does not match the submitted val_id.",
+    };
+  }
+
+  const rawAmount: unknown = r.amount;
+  const returnedAmount: number =
+    typeof rawAmount === "string" && rawAmount.trim() !== ""
+      ? Number(rawAmount)
+      : typeof rawAmount === "number"
+        ? rawAmount
+        : NaN;
+  if (!Number.isFinite(returnedAmount) || returnedAmount !== order.totalAmount) {
     return {
       ok: false,
       status: 400,
@@ -495,7 +523,7 @@ async function verifyGatewayForOrder(
   }
 
   const returnedCurrency: string =
-    (result as { currency?: string })?.currency || "";
+    typeof r.currency === "string" ? r.currency : "";
   if (returnedCurrency !== "BDT") {
     return {
       ok: false,
@@ -1608,8 +1636,8 @@ const callbackHandlers = {
       }
 
       // 2.-6. Full trusted verification against THIS order — the server
-      //    side Validation API only (status SUCCESS, tran_id, amount,
-      //    BDT currency), identical for success and IPN callbacks. A
+      //    side Validation API only (status VALID/VALIDATED, tran_id,
+      //    val_id, amount, BDT currency), identical for success and IPN callbacks. A
       //    valid val_id from a different transaction never passes.
       //    On any failure: no Payment record, no Order change.
       const verification = await verifyGatewayForOrder(order, val_id);

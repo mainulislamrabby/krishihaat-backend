@@ -174,7 +174,21 @@ test("signed VALID with failing Validation API: no record, no deduction (signatu
 
 test("signed VALID passes Validation API: confirmed + deducted exactly once", async () => {
   const { order } = await setup();
-  setValidateResponder(() => validateSuccess(order));
+  setValidateResponder((valId) => validateSuccess(order, valId));
+  const res = await postSignedIpn(order, { status: "VALID" });
+  assert.equal(res.status, 200);
+  assert.equal(res.body.success, true);
+  const state = await observeState(order.tranId);
+  assert.equal(state.order.status, "confirmed");
+  assert.equal(state.order.paymentStatus, "paid");
+  assert.equal(state.payments.length, 1);
+  assert.equal(state.payments[0].status, "VALID");
+  assert.equal(Number(state.batch.availableKg), 98);
+});
+
+test("signed VALID with VALIDATED validation response is accepted (repeat-validation shape)", async () => {
+  const { order } = await setup();
+  setValidateResponder((valId) => validateSuccess(order, valId, "VALIDATED"));
   const res = await postSignedIpn(order, { status: "VALID" });
   assert.equal(res.status, 200);
   assert.equal(res.body.success, true);
@@ -236,7 +250,7 @@ test("browser C3 FAILED first; signed CANCELLED IPN after conflicts and cannot r
 
 test("VALID IPN then browser C3: paid order never downgraded", async () => {
   const { order } = await setup();
-  setValidateResponder(() => validateSuccess(order));
+  setValidateResponder((valId) => validateSuccess(order, valId));
   await postSignedIpn(order, { status: "VALID" });
   setQueryResponder(() => queryFailed(order));
   const res = await postCallback("/callback/fail", { tran_id: order.tranId });
