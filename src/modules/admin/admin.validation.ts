@@ -30,6 +30,16 @@ export const adminBatchesQuerySchema = paginationSchema.extend({
 
 export const adminPaymentsQuerySchema = paginationSchema;
 
+/** Optional month window for the admin analytics aggregation (1–24 months). */
+export const adminStatsQuerySchema = z.object({
+  months: z.coerce
+    .number()
+    .int({ message: "Months must be a whole number." })
+    .min(1, { message: "Months must be at least 1." })
+    .max(24, { message: "Months must be 24 or fewer." })
+    .default(12),
+});
+
 /**
  * Strict body for operator verification: only `isVerified` is accepted so an
  * admin request can never change a user's role or authentication fields here.

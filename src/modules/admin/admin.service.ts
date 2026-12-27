@@ -116,11 +116,79 @@ async function validPaymentTotals(): Promise<{
   };
 }
 
+export type AdminMonthlyPoint = {
+  month: string;
+  orders: number;
+  validRevenueBdt: number;
+};
+
+/**
+ * Real monthly activity from MongoDB aggregations: order counts by
+ * `createdAt` month and valid-payment revenue (BDT) by `createdAt` month.
+ * Returns a continuous UTC month window with honest zeros for empty months.
+ * Failed/cancelled payments never contribute to revenue.
+ */
+async function monthlyActivity(months: number): Promise<AdminMonthlyPoint[]> {
+  const db = getDb();
+  const now = new Date();
+  const start = new Date(
+    Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - (months - 1), 1),
+  );
+  const monthFormat = {
+    $dateToString: { format: "%Y-%m", date: "$createdAt", timezone: "UTC" },
+  };
+
+  const [orderAgg, paymentAgg] = await Promise.all([
+    db
+      .collection("orders")
+      .aggregate<{ _id: string; orders: number }>([
+        { $match: { createdAt: { $gte: start } } },
+        { $group: { _id: monthFormat, orders: { $sum: 1 } } },
+      ])
+      .toArray(),
+    db
+      .collection("payments")
+      .aggregate<{ _id: string; validRevenueBdt: number }>([
+        { $match: { status: "VALID", createdAt: { $gte: start } } },
+        {
+          $group: {
+            _id: monthFormat,
+            validRevenueBdt: { $sum: { $ifNull: ["$amount", 0] } },
+          },
+        },
+      ])
+      .toArray(),
+  ]);
+
+  const orderByMonth = new Map(
+    orderAgg.map((row) => [row._id, Number(row.orders) || 0]),
+  );
+  const revenueByMonth = new Map(
+    paymentAgg.map((row) => [row._id, Number(row.validRevenueBdt) || 0]),
+  );
+
+  const points: AdminMonthlyPoint[] = [];
+  for (let i = 0; i < months; i += 1) {
+    const date = new Date(
+      Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + i, 1),
+    );
+    const month = `${date.getUTCFullYear()}-${String(
+      date.getUTCMonth() + 1,
+    ).padStart(2, "0")}`;
+    points.push({
+      month,
+      orders: orderByMonth.get(month) ?? 0,
+      validRevenueBdt: revenueByMonth.get(month) ?? 0,
+    });
+  }
+  return points;
+}
+
 /** Admin overview statistics backed by MongoDB aggregations. */
-export async function getAdminStats() {
+export async function getAdminStats(months = 12) {
   const db = getDb();
 
-  const [userAgg, cropAgg, batchAgg, orderAgg, payments] = await Promise.all([
+  const [userAgg, cropAgg, batchAgg, orderAgg, payments, monthly] = await Promise.all([
     db
       .collection("user")
       .aggregate<{
@@ -181,6 +249,7 @@ export async function getAdminStats() {
       ])
       .toArray(),
     validPaymentTotals(),
+    monthlyActivity(months),
   ]);
 
   const users = userAgg[0] ?? {
@@ -206,6 +275,12 @@ export async function getAdminStats() {
     validPaymentCount: payments.validPaymentCount,
     revenueBasis: "valid_payments_only",
     paymentIntegrationPending: payments.paymentIntegrationPending,
+    monthly,
+    chartBasis: {
+      orders: "orders.createdAt",
+      revenue: "valid_payments_only",
+      timezone: "UTC",
+    },
   };
 }
 

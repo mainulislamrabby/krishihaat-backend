@@ -3,6 +3,7 @@ import * as adminService from "./admin.service.js";
 import {
   adminBatchesQuerySchema,
   adminPaymentsQuerySchema,
+  adminStatsQuerySchema,
   adminUsersQuerySchema,
   parseOrThrow,
   verifyOperatorSchema,
@@ -15,12 +16,13 @@ import { HttpError } from "../../errors.js";
  */
 
 export async function getAdminStats(
-  _req: Request,
+  req: Request,
   res: Response,
   next: NextFunction,
 ): Promise<void> {
   try {
-    res.json(await adminService.getAdminStats());
+    const { months } = parseOrThrow(adminStatsQuerySchema, req.query);
+    res.json(await adminService.getAdminStats(months));
   } catch (err) {
     next(err);
   }
