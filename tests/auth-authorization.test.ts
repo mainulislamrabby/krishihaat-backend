@@ -846,3 +846,53 @@ test("public routes remain accessible without any Authorization header", async (
   assert.equal(detail.status, 200);
   assert.equal(detail.body.batch._id, batchAId.toHexString());
 });
+
+test("401 responses distinguish TOKEN_REQUIRED from TOKEN_INVALID without leaking internals", async () => {
+  const missing = await request("GET", "/api/auth/me");
+  assert.equal(missing.status, 401);
+  assert.equal(missing.body.error, "UNAUTHORIZED");
+  assert.equal(missing.body.code, "TOKEN_REQUIRED");
+  assert.equal(missing.body.message, "Authentication required.");
+
+  const expired = await request("GET", "/api/auth/me", {
+    token: await mintToken({ expired: true }),
+  });
+  assert.equal(expired.status, 401);
+  assert.equal(expired.body.error, "UNAUTHORIZED");
+  assert.equal(expired.body.code, "TOKEN_INVALID");
+  assert.equal(
+    expired.body.message,
+    "Your session is invalid or has expired. Please log in again.",
+  );
+  assert.ok(!JSON.stringify(expired.body).includes("jwt"));
+});
+
+test("403 authorization denial is distinct from 401 authentication failure", async () => {
+  const buyerToken = await mintToken({ id: buyerA.id, email: buyerA.email, role: "user" });
+  const denied = await request("GET", "/api/admin/users", { token: buyerToken });
+  assert.equal(denied.status, 403);
+  assert.equal(denied.body.error, "FORBIDDEN");
+  assert.equal(
+    denied.body.message,
+    "You do not have permission to access this resource.",
+  );
+  assert.equal(denied.body.code, undefined);
+});
+
+test("profile update keeps existing JWT valid and role derived from DB", async () => {
+  const token = await mintToken({ id: admin.id, email: admin.email, role: "admin" });
+  const before = await request("GET", "/api/auth/role/admin", { token });
+  assert.equal(before.status, 200);
+
+  const patch = await request("PATCH", "/api/auth/me", {
+    token,
+    body: { name: "Renamed Admin" },
+  });
+  assert.equal(patch.status, 200);
+  assert.equal(patch.body.name, "Renamed Admin");
+  assert.equal(patch.body.role, "admin");
+
+  // Same JWT remains valid after profile update (no key/session rotation).
+  const after = await request("GET", "/api/auth/role/admin", { token });
+  assert.equal(after.status, 200);
+});

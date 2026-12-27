@@ -96,13 +96,41 @@ function fail(
   status: number,
   error: "UNAUTHORIZED" | "FORBIDDEN" | "INTERNAL_ERROR",
   message: string,
+  code?: "TOKEN_REQUIRED" | "TOKEN_INVALID",
 ): void {
-  res.status(status).json({ error, message });
+  res.status(status).json(code ? { error, code, message } : { error, message });
 }
 
 const AUTH_REQUIRED_MESSAGE = "Authentication required.";
 const AUTH_INVALID_MESSAGE =
   "Your session is invalid or has expired. Please log in again.";
+
+/**
+ * Diagnostic only: inspect UNVERIFIED JWT claims to warn about a frontend /
+ * backend BETTER_AUTH_URL (issuer/audience) mismatch. Claims are never
+ * trusted for authorization; verifyJWT still enforces signature and claims.
+ * No token, secret or env value is logged.
+ */
+function warnIfOriginMismatch(token: string): void {
+  try {
+    const part = token.split(".")[1];
+    if (!part) return;
+    const payload = JSON.parse(
+      Buffer.from(part.replace(/-/g, "+").replace(/_/g, "/"), "base64").toString("utf8"),
+    ) as { iss?: unknown; aud?: unknown };
+    if (
+      (typeof payload.iss === "string" && payload.iss !== AUTH_ORIGIN) ||
+      (typeof payload.aud === "string" && payload.aud !== AUTH_ORIGIN)
+    ) {
+      console.warn(
+        "[auth] A JWT was rejected with an issuer/audience that does not match " +
+          "the backend BETTER_AUTH_URL. Ensure frontend and backend use the same BETTER_AUTH_URL.",
+      );
+    }
+  } catch {
+    // Ignore malformed payloads — verification failure is reported below.
+  }
+}
 
 /**
  * `verifyToken` — reads `Authorization: Bearer <jwt>`, verifies it with
@@ -121,12 +149,12 @@ export async function verifyToken(
   try {
     const header = req.headers.authorization;
     if (typeof header !== "string") {
-      fail(res, 401, "UNAUTHORIZED", AUTH_REQUIRED_MESSAGE);
+      fail(res, 401, "UNAUTHORIZED", AUTH_REQUIRED_MESSAGE, "TOKEN_REQUIRED");
       return;
     }
     const match = /^Bearer[ \t]+(.+)$/i.exec(header.trim());
     if (!match?.[1]) {
-      fail(res, 401, "UNAUTHORIZED", AUTH_REQUIRED_MESSAGE);
+      fail(res, 401, "UNAUTHORIZED", AUTH_REQUIRED_MESSAGE, "TOKEN_REQUIRED");
       return;
     }
 
@@ -136,7 +164,8 @@ export async function verifyToken(
       typeof payload.sub !== "string" ||
       typeof payload.email !== "string"
     ) {
-      fail(res, 401, "UNAUTHORIZED", AUTH_INVALID_MESSAGE);
+      warnIfOriginMismatch(match[1]);
+      fail(res, 401, "UNAUTHORIZED", AUTH_INVALID_MESSAGE, "TOKEN_INVALID");
       return;
     }
 
@@ -144,7 +173,7 @@ export async function verifyToken(
     next();
   } catch {
     // Never expose verification internals.
-    fail(res, 401, "UNAUTHORIZED", AUTH_INVALID_MESSAGE);
+    fail(res, 401, "UNAUTHORIZED", AUTH_INVALID_MESSAGE, "TOKEN_INVALID");
   }
 }
 

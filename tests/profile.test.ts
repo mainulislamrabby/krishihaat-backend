@@ -52,6 +52,11 @@ const otherUser = {
   email: `profile-other-${TAG}@example.test`,
   role: "user",
 };
+const adminUser = {
+  id: new ObjectId(),
+  email: `profile-admin-${TAG}@example.test`,
+  role: "admin",
+};
 const deletedUser = {
   id: new ObjectId(),
   email: `profile-deleted-${TAG}@example.test`,
@@ -141,7 +146,12 @@ before(async () => {
   });
   await db
     .collection("user")
-    .insertMany([makeUser(buyer), makeUser(operator), makeUser(otherUser)]);
+    .insertMany([
+      makeUser(buyer),
+      makeUser(operator),
+      makeUser(otherUser),
+      makeUser(adminUser),
+    ]);
 
   const authRoutes = (await import("../src/routes/auth.js")).default;
   const app = express();
@@ -359,6 +369,25 @@ test("GET and PATCH reject a valid JWT for a missing account", async () => {
   });
   assert.equal(patchRes.status, 401);
   assert.equal(patchRes.body.error, "UNAUTHORIZED");
+});
+
+test("authenticated GET and PATCH work for admin role without role or verification changes", async () => {
+  const token = await mintToken(adminUser);
+  const getRes = await request("GET", { token });
+  assert.equal(getRes.status, 200);
+  assert.equal(getRes.body.role, "admin");
+  assert.equal(getRes.body.email, adminUser.email);
+
+  const patchRes = await request("PATCH", {
+    token,
+    body: { name: "Admin Updated", district: "Dhaka" },
+  });
+  assert.equal(patchRes.status, 200);
+  assert.equal(patchRes.body.name, "Admin Updated");
+  assert.equal(patchRes.body.district, "Dhaka");
+  assert.equal(patchRes.body.role, "admin");
+  assert.equal(patchRes.body.isVerified, false);
+  assert.equal(patchRes.body.email, adminUser.email);
 });
 
 test("PATCH response reflects persisted database state without protected fields", async () => {
