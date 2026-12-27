@@ -610,3 +610,175 @@ test("production isolation: canary exists only in krishihaat_test", async () => 
 test("production five-collection digest is unchanged mid-suite", async () => {
   await verifyProductionUnchanged();
 });
+
+// ---------------------------------------------------------------------------
+// Challenge 4, Step 2 — permanent atomicity regression cases (A1, A2, B, C, D)
+// ---------------------------------------------------------------------------
+
+function callbackFields(order: any, valId = "VALX") {
+  return {
+    tran_id: order.tranId,
+    val_id: valId,
+    status: "VALID",
+    amount: String(order.totalAmount),
+    currency: "BDT",
+    card_type: "VISA-Test",
+  };
+}
+
+test("non-open batch (dispatched) at finalization: VALID payment kept, order cancelled/refund_pending, no deduction", async () => {
+  const batch = await seedBatch({ availableKg: 100, status: "dispatched" });
+  const order = await seedOrder(batch, { quantityKg: 2, pricePerKg: 100 });
+  setValidateResponder((valId) => validateSuccess(order, valId));
+
+  const res = await postCallback("/callback/success", callbackFields(order));
+  assert.equal(res.status, 200);
+  assert.match(String(res.body.message), /refund is pending/);
+
+  const state = await observeState(order.tranId);
+  assert.equal(state.order.status, "cancelled");
+  assert.equal(state.order.paymentStatus, "refund_pending");
+  assert.equal(state.payments.length, 1);
+  assert.equal(state.payments[0].status, "VALID");
+  assert.equal(Number(state.batch.availableKg), 100);
+  assert.ok(Number(state.batch.availableKg) >= 0);
+  assert.equal(state.batch.status, "dispatched");
+});
+
+test("non-open batch (cancelled) at finalization: VALID payment kept, order cancelled/refund_pending, no deduction", async () => {
+  const batch = await seedBatch({ availableKg: 100, status: "cancelled" });
+  const order = await seedOrder(batch, { quantityKg: 2, pricePerKg: 100 });
+  setValidateResponder((valId) => validateSuccess(order, valId));
+
+  const res = await postCallback("/callback/success", callbackFields(order));
+  assert.equal(res.status, 200);
+  assert.match(String(res.body.message), /refund is pending/);
+
+  const state = await observeState(order.tranId);
+  assert.equal(state.order.status, "cancelled");
+  assert.equal(state.order.paymentStatus, "refund_pending");
+  assert.equal(state.payments.length, 1);
+  assert.equal(state.payments[0].status, "VALID");
+  assert.equal(Number(state.batch.availableKg), 100);
+  assert.ok(Number(state.batch.availableKg) >= 0);
+  assert.equal(state.batch.status, "cancelled");
+});
+
+test("concurrent valid payments for two distinct orders competing for last stock: exactly one confirmed and one refund_pending, no overselling", async () => {
+  const batch = await seedBatch({ availableKg: 3 });
+  const order1 = await seedOrder(batch, { quantityKg: 2, pricePerKg: 100 });
+  const order2 = await seedOrder(batch, { quantityKg: 2, pricePerKg: 100 });
+  assert.notEqual(order1.tranId, order2.tranId);
+
+  // Deterministic barrier: both HTTP requests must enter the shared validation
+  // step before either proceeds into commitValidatedPayment. No sleeps/polling.
+  let arrived = 0;
+  let release!: () => void;
+  const bothArrived = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  setValidateResponder(async (valId) => {
+    arrived += 1;
+    if (arrived === 2) release();
+    await bothArrived;
+    return validateSuccess(valId === "V1" ? order1 : order2, valId);
+  });
+
+  const [r1, r2] = await Promise.all([
+    postCallback("/callback/success", callbackFields(order1, "V1")),
+    postCallback("/callback/success", callbackFields(order2, "V2")),
+  ]);
+  assert.equal(arrived, 2, "both validations reached the barrier");
+  assert.equal(r1.status, 200);
+  assert.equal(r2.status, 200);
+
+  const s1 = await observeState(order1.tranId);
+  const s2 = await observeState(order2.tranId);
+  const states = [s1, s2];
+
+  const confirmed = states.filter(
+    (s) => s.order.status === "confirmed" && s.order.paymentStatus === "paid",
+  );
+  const refundPending = states.filter(
+    (s) =>
+      s.order.status === "cancelled" &&
+      s.order.paymentStatus === "refund_pending",
+  );
+  assert.equal(confirmed.length, 1, "exactly one order confirmed/paid");
+  assert.equal(refundPending.length, 1, "exactly one order cancelled/refund_pending");
+
+  for (const state of states) {
+    assert.equal(String(state.order.batchId), String(batch._id));
+    assert.equal(state.payments.length, 1);
+    assert.equal(state.payments[0].status, "VALID");
+    assert.equal(String(state.batch._id), String(batch._id));
+    assert.equal(state.batch.status, "open");
+    assert.equal(Number(state.batch.availableKg), 1);
+    assert.ok(Number(state.batch.availableKg) >= 0);
+  }
+});
+
+test("sequential duplicate signed VALID IPN after confirmation is idempotent", async () => {
+  const batch = await seedBatch({ availableKg: 100 });
+  const order = await seedOrder(batch, { quantityKg: 2, pricePerKg: 100 });
+  setValidateResponder((valId) => validateSuccess(order, valId));
+
+  const ipn = signIpn(ipnFields(order, { status: "VALID" }));
+  const first = await postCallback("/callback/ipn", ipn);
+  assert.equal(first.status, 200);
+  assert.equal(first.body.success, true);
+
+  const afterFirst = await observeState(order.tranId);
+  assert.equal(afterFirst.order.status, "confirmed");
+  assert.equal(afterFirst.order.paymentStatus, "paid");
+  assert.equal(afterFirst.payments.length, 1);
+  assert.equal(afterFirst.payments[0].status, "VALID");
+  assert.equal(Number(afterFirst.batch.availableKg), 98);
+  const paymentId = String(afterFirst.payments[0]._id);
+
+  const dup = await postCallback("/callback/ipn", ipn);
+  assert.equal(dup.status, 200);
+  assert.match(String(dup.body.message), /Already processed/);
+
+  const afterDup = await observeState(order.tranId);
+  assert.equal(afterDup.order.status, "confirmed");
+  assert.equal(afterDup.order.paymentStatus, "paid");
+  assert.equal(afterDup.payments.length, 1);
+  assert.equal(afterDup.payments[0].status, "VALID");
+  assert.equal(String(afterDup.payments[0]._id), paymentId);
+  assert.equal(Number(afterDup.batch.availableKg), 98);
+});
+
+test("sequential signed VALID IPN followed by browser success callback is idempotent", async () => {
+  const batch = await seedBatch({ availableKg: 100 });
+  const order = await seedOrder(batch, { quantityKg: 2, pricePerKg: 100 });
+  setValidateResponder((valId) => validateSuccess(order, valId));
+
+  const ipn = signIpn(ipnFields(order, { status: "VALID" }));
+  const first = await postCallback("/callback/ipn", ipn);
+  assert.equal(first.status, 200);
+  assert.equal(first.body.success, true);
+
+  const afterIpn = await observeState(order.tranId);
+  assert.equal(afterIpn.order.status, "confirmed");
+  assert.equal(afterIpn.order.paymentStatus, "paid");
+  assert.equal(afterIpn.payments.length, 1);
+  assert.equal(afterIpn.payments[0].status, "VALID");
+  assert.equal(Number(afterIpn.batch.availableKg), 98);
+  const paymentId = String(afterIpn.payments[0]._id);
+
+  // Use the same val_id emitted by ipnFields so Validation API details match.
+  const second = await postCallback(
+    "/callback/success",
+    callbackFields(order, ipn.val_id),
+  );
+  assert.equal(second.status, 200);
+
+  const afterSuccess = await observeState(order.tranId);
+  assert.equal(afterSuccess.order.status, "confirmed");
+  assert.equal(afterSuccess.order.paymentStatus, "paid");
+  assert.equal(afterSuccess.payments.length, 1);
+  assert.equal(afterSuccess.payments[0].status, "VALID");
+  assert.equal(String(afterSuccess.payments[0]._id), paymentId);
+  assert.equal(Number(afterSuccess.batch.availableKg), 98);
+});
