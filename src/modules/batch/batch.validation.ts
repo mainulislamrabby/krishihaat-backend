@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { parseOrThrow } from "../crop/crop.validation.js";
+import { CROP_CATEGORIES } from "../crop/crop.interface.js";
 import { HttpError } from "../../errors.js";
 
 /**
@@ -128,6 +129,56 @@ export const batchStatusSchema = z.object({
       'Status must be one of "dispatched", "delivered" or "cancelled".',
   }),
 });
+
+/**
+ * Public list query: GET /api/batches?search=&category=&district=&sort=
+ *
+ * Empty/whitespace-only values behave like omitted values; invalid values
+ * and repeated parameters become 400 INVALID_INPUT via parseOrThrow.
+ * Unknown keys (e.g. future pagination params) are stripped, so the
+ * public endpoint always stays open-only and keeps its `{ batches }` shape.
+ */
+export const BATCH_LIST_SORT_KEYS = [
+  "price-asc",
+  "price-desc",
+  "earliest",
+  "newest",
+] as const;
+
+export type BatchListSortKey = (typeof BATCH_LIST_SORT_KEYS)[number];
+
+/** Normalize empty strings to `undefined` without coercing arrays/objects. */
+const omitEmpty = (value: unknown): unknown =>
+  typeof value === "string" && value.trim() === "" ? undefined : value;
+
+export const batchListQuerySchema = z.object({
+  search: z.preprocess(
+    omitEmpty,
+    z
+      .string()
+      .trim()
+      .max(100, { message: "Search must be 100 characters or fewer." })
+      .optional(),
+  ),
+  category: z.preprocess(omitEmpty, z.enum(CROP_CATEGORIES).optional()),
+  district: z.preprocess(
+    omitEmpty,
+    z
+      .string()
+      .trim()
+      .max(80, { message: "District must be 80 characters or fewer." })
+      .optional(),
+  ),
+  sort: z.preprocess(
+    omitEmpty,
+    z.enum(BATCH_LIST_SORT_KEYS, {
+      error:
+        'Sort must be one of "price-asc", "price-desc", "earliest" or "newest".',
+    }).optional(),
+  ),
+});
+
+export type BatchListQuery = z.infer<typeof batchListQuerySchema>;
 
 /**
  * Server-managed fields that must NEVER be accepted from a client.

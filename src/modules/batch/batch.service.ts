@@ -1,4 +1,4 @@
-import { isValidObjectId } from "mongoose";
+import { isValidObjectId, type QueryFilter } from "mongoose";
 import { Batch } from "./batch.model.js";
 import { Crop } from "../crop/crop.model.js";
 import {
@@ -6,7 +6,9 @@ import {
   type BatchCreateInput,
   type BatchStatus,
   type BatchUpdateInput,
+  type IBatch,
 } from "./batch.interface.js";
+import type { BatchListQuery } from "./batch.validation.js";
 import { getDb, idToMongoId, ObjectId } from "../../db.js";
 import { HttpError } from "../../errors.js";
 
@@ -106,10 +108,45 @@ function notFound(): HttpError {
 // Public (unauthenticated) reads — open batches only.
 // ---------------------------------------------------------------------------
 
-export async function listOpenBatches() {
-  // Kept as a single filter point so server-side search/filter/sort/
-  // pagination (later challenges) can extend it without touching routes.
-  return Batch.find({ status: "open" }).sort({ createdAt: -1 }).lean();
+/** Escape regex metacharacters so user search text is always literal. */
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** Deterministic MongoDB sort documents for each public sort option. */
+const PUBLIC_BATCH_SORTS = {
+  "price-asc": { pricePerKg: 1 as const, createdAt: -1 as const },
+  "price-desc": { pricePerKg: -1 as const, createdAt: -1 as const },
+  earliest: { harvestDate: 1 as const, createdAt: -1 as const },
+  newest: { harvestDate: -1 as const, createdAt: -1 as const },
+} as const;
+
+/**
+ * Server-side search, filter and sort for public open batches.
+ *
+ * `status: "open"` is always enforced here — query parameters can never
+ * expose dispatched/delivered/cancelled batches. All criteria are applied
+ * in MongoDB; no client-side filtering or sorting is needed.
+ */
+export async function listOpenBatches(query: BatchListQuery = {}) {
+  const filter: QueryFilter<IBatch> = { status: "open" };
+
+  if (query.category) {
+    filter.category = query.category;
+  }
+  if (query.district) {
+    filter.district = query.district;
+  }
+  if (query.search) {
+    const rx = new RegExp(escapeRegex(query.search), "i");
+    filter.$or = [{ title: rx }, { cropName: rx }, { farmName: rx }];
+  }
+
+  const sort = query.sort
+    ? PUBLIC_BATCH_SORTS[query.sort]
+    : { createdAt: -1 as const };
+
+  return Batch.find(filter).sort(sort).lean();
 }
 
 export async function getOpenBatch(id: string) {

@@ -2,6 +2,7 @@ import type { NextFunction, Request, Response } from "express";
 import * as batchService from "./batch.service.js";
 import {
   batchCreateSchema,
+  batchListQuerySchema,
   batchStatusSchema,
   batchUpdateSchema,
   parseOrThrow,
@@ -24,14 +25,15 @@ function requireBatchIdParam(req: Request): string {
   return typeof raw === "string" ? raw : "";
 }
 
-/** GET /api/batches — public: open batches only. */
+/** GET /api/batches — public: open batches only, with server-side search/filter/sort. */
 export async function getPublicBatches(
   req: Request,
   res: Response,
   next: NextFunction,
 ): Promise<void> {
   try {
-    const batches = await batchService.listOpenBatches();
+    const query = parseOrThrow(batchListQuerySchema, req.query);
+    const batches = await batchService.listOpenBatches(query);
     res.json({ batches });
   } catch (err) {
     next(err);
