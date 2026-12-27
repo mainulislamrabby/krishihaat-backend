@@ -131,13 +131,15 @@ export const batchStatusSchema = z.object({
 });
 
 /**
- * Public list query: GET /api/batches?search=&category=&district=&sort=
+ * Public list query: GET /api/batches?search=&category=&district=&sort=&page=&limit=
  *
  * Empty/whitespace-only values behave like omitted values; invalid values
  * and repeated parameters become 400 INVALID_INPUT via parseOrThrow.
- * Unknown keys (e.g. future pagination params) are stripped, so the
- * public endpoint always stays open-only and keeps its `{ batches }` shape.
+ * The page size is fixed at 9: `limit=9` is accepted for compatibility,
+ * while any other limit is rejected so clients cannot change the page size.
  */
+export const PUBLIC_BATCH_PAGE_SIZE = 9;
+
 export const BATCH_LIST_SORT_KEYS = [
   "price-asc",
   "price-desc",
@@ -175,6 +177,18 @@ export const batchListQuerySchema = z.object({
       error:
         'Sort must be one of "price-asc", "price-desc", "earliest" or "newest".',
     }).optional(),
+  ),
+  page: z.preprocess(
+    omitEmpty,
+    z.coerce
+      .number()
+      .int({ message: "Page must be a whole number." })
+      .min(1, { message: "Page must be at least 1." })
+      .default(1),
+  ),
+  limit: z.preprocess(
+    omitEmpty,
+    z.literal("9", { error: "Limit must be 9." }).optional(),
   ),
 });
 

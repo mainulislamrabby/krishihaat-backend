@@ -7,6 +7,7 @@ import {
   getMyBatch,
   getPublicBatch,
   getPublicBatches,
+  getPublicBatchOptions,
   listMyBatches,
   updateMyBatch,
 } from "./batch.controller.js";
@@ -34,8 +35,9 @@ import {
  */
 const router = Router();
 
-// Public reads.
+// Public reads. Static /options comes before parameterized /:id.
 router.get("/", getPublicBatches);
+router.get("/options", getPublicBatchOptions);
 
 // Operator reads (own batches only).
 router.get(

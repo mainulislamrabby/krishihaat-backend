@@ -181,10 +181,18 @@ after(async () => {
   }
 });
 
-test("default query returns only open batches in createdAt:-1 order with { batches } shape", async () => {
+test("default query returns only open batches in createdAt:-1 order with pagination metadata", async () => {
   const res = await get();
   assert.equal(res.status, 200);
-  assert.deepEqual(Object.keys(res.body).sort(), ["batches"]);
+  assert.deepEqual(Object.keys(res.body).sort(), [
+    "batches",
+    "page",
+    "total",
+    "totalPages",
+  ]);
+  assert.equal(res.body.page, 1);
+  assert.ok(res.body.total >= 5);
+  assert.ok(res.body.totalPages >= 1);
   assert.deepEqual(titles(res.body), [
     "Regex.* Mango",
     "Chinigura Rice Harvest",
@@ -330,21 +338,39 @@ test("empty query values behave like omitted values", async () => {
   ]);
 });
 
-test("unknown status, page and limit params cannot expose non-open batches or paginate", async () => {
+test("unknown status params cannot expose non-open batches", async () => {
   for (const query of [
     "?status=dispatched",
     "?status=delivered",
     "?status=cancelled",
-    "?page=2&limit=9",
-    "?status=delivered&page=2&limit=9",
+    "?status=delivered&foo=bar",
   ]) {
     const res = await get(query);
     assert.equal(res.status, 200, `expected 200 for ${query}`);
-    assert.deepEqual(Object.keys(res.body).sort(), ["batches"]);
-    assert.equal(seeded(res.body).length, 5, `no pagination for ${query}`);
+    assert.deepEqual(Object.keys(res.body).sort(), [
+      "batches",
+      "page",
+      "total",
+      "totalPages",
+    ]);
+    assert.equal(seeded(res.body).length, 5, `open fixtures for ${query}`);
+    assert.equal(res.body.page, 1);
     assert.ok(
       !seeded(res.body).some((b: any) => b.status !== "open"),
       `non-open batch exposed for ${query}`,
     );
   }
+});
+
+test("limit=9 is accepted for compatibility without changing page size", async () => {
+  const res = await get("?limit=9");
+  assert.equal(res.status, 200);
+  assert.deepEqual(Object.keys(res.body).sort(), [
+    "batches",
+    "page",
+    "total",
+    "totalPages",
+  ]);
+  assert.equal(res.body.page, 1);
+  assert.equal(seeded(res.body).length, 5);
 });

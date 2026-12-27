@@ -8,7 +8,10 @@ import {
   type BatchUpdateInput,
   type IBatch,
 } from "./batch.interface.js";
-import type { BatchListQuery } from "./batch.validation.js";
+import {
+  PUBLIC_BATCH_PAGE_SIZE,
+  type BatchListQuery,
+} from "./batch.validation.js";
 import { getDb, idToMongoId, ObjectId } from "../../db.js";
 import { HttpError } from "../../errors.js";
 
@@ -121,14 +124,8 @@ const PUBLIC_BATCH_SORTS = {
   newest: { harvestDate: -1 as const, createdAt: -1 as const },
 } as const;
 
-/**
- * Server-side search, filter and sort for public open batches.
- *
- * `status: "open"` is always enforced here — query parameters can never
- * expose dispatched/delivered/cancelled batches. All criteria are applied
- * in MongoDB; no client-side filtering or sorting is needed.
- */
-export async function listOpenBatches(query: BatchListQuery = {}) {
+/** Build the Challenge 1 open-batch filter (shared by count and page query). */
+function buildOpenBatchFilter(query: Partial<BatchListQuery>): QueryFilter<IBatch> {
   const filter: QueryFilter<IBatch> = { status: "open" };
 
   if (query.category) {
@@ -141,12 +138,62 @@ export async function listOpenBatches(query: BatchListQuery = {}) {
     const rx = new RegExp(escapeRegex(query.search), "i");
     filter.$or = [{ title: rx }, { cropName: rx }, { farmName: rx }];
   }
+  return filter;
+}
 
-  const sort = query.sort
+/** Resolve the Challenge 1 deterministic sort document. */
+function resolveOpenBatchSort(query: Partial<BatchListQuery>) {
+  return query.sort
     ? PUBLIC_BATCH_SORTS[query.sort]
     : { createdAt: -1 as const };
+}
 
-  return Batch.find(filter).sort(sort).lean();
+/**
+ * Server-side search, filter, sort and pagination for public open batches.
+ *
+ * `status: "open"` is always enforced here — query parameters can never
+ * expose dispatched/delivered/cancelled batches. All criteria are applied
+ * in MongoDB; no client-side filtering, sorting or slicing is needed.
+ */
+export async function listOpenBatches(query: Partial<BatchListQuery> = {}) {
+  const filter = buildOpenBatchFilter(query);
+  const sort = resolveOpenBatchSort(query);
+  const page = query.page ?? 1;
+
+  const [total, batches] = await Promise.all([
+    Batch.countDocuments(filter),
+    Batch.find(filter)
+      .sort(sort)
+      .skip((page - 1) * PUBLIC_BATCH_PAGE_SIZE)
+      .limit(PUBLIC_BATCH_PAGE_SIZE)
+      .lean(),
+  ]);
+
+  return {
+    batches,
+    total,
+    page,
+    totalPages: Math.max(1, Math.ceil(total / PUBLIC_BATCH_PAGE_SIZE)),
+  };
+}
+
+/**
+ * Read-only metadata for public filter dropdowns: distinct districts and
+ * categories plus the total count of open batches. Lets the frontend keep
+ * complete filter options after the main endpoint becomes paginated.
+ */
+export async function getOpenBatchOptions() {
+  const filter: QueryFilter<IBatch> = { status: "open" };
+  const [districts, categories, totalPublished] = await Promise.all([
+    Batch.distinct("district", filter),
+    Batch.distinct("category", filter),
+    Batch.countDocuments(filter),
+  ]);
+  return {
+    districts: (districts as string[]).sort(),
+    categories: (categories as string[]).sort(),
+    totalPublished,
+  };
 }
 
 export async function getOpenBatch(id: string) {

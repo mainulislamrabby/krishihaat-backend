@@ -25,7 +25,7 @@ function requireBatchIdParam(req: Request): string {
   return typeof raw === "string" ? raw : "";
 }
 
-/** GET /api/batches — public: open batches only, with server-side search/filter/sort. */
+/** GET /api/batches — public: paginated open batches with search/filter/sort. */
 export async function getPublicBatches(
   req: Request,
   res: Response,
@@ -33,8 +33,21 @@ export async function getPublicBatches(
 ): Promise<void> {
   try {
     const query = parseOrThrow(batchListQuerySchema, req.query);
-    const batches = await batchService.listOpenBatches(query);
-    res.json({ batches });
+    const page = await batchService.listOpenBatches(query);
+    res.json(page);
+  } catch (err) {
+    next(err);
+  }
+}
+
+/** GET /api/batches/options — public: open-only filter dropdown metadata. */
+export async function getPublicBatchOptions(
+  _req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    res.json(await batchService.getOpenBatchOptions());
   } catch (err) {
     next(err);
   }
