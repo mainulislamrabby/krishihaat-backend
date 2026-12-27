@@ -1,4 +1,6 @@
-﻿import "dotenv/config";
+﻿/// <reference path="./types/express.d.ts" />
+/// <reference path="./types/sslcommerz-lts.d.ts" />
+import "dotenv/config";
 import express, {
   type Express,
   type NextFunction,
