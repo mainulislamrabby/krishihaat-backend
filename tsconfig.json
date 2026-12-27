@@ -22,5 +22,9 @@
 
     "noEmit": true
   },
+  "files": [
+    "src/types/express.d.ts",
+    "src/types/sslcommerz-lts.d.ts"
+  ],
   "include": ["src", "tests"]
 }
